@@ -588,7 +588,7 @@ struct OperationRequest {
     return request;
   }
   /// Construct a diagnostic command followed by a CRC-protected word read.
-  /// @param cmdWord Arbitrary 16-bit command word.
+  /// @param cmdWord Nonzero 16-bit command outside the managed command set.
   /// @param count Number of returned words in the supported range 1..3.
   /// @return Diagnostic request; execution invalidates managed state.
   static OperationRequest diagnosticReadWords(uint16_t cmdWord, uint8_t count) {
@@ -598,7 +598,7 @@ struct OperationRequest {
     return request;
   }
   /// Construct an arbitrary diagnostic command write.
-  /// @param cmdWord Arbitrary 16-bit command word.
+  /// @param cmdWord Nonzero 16-bit command outside the managed command set.
   /// @return Diagnostic request; execution invalidates managed state.
   static OperationRequest diagnosticWriteCommand(uint16_t cmdWord) {
     OperationRequest request = make(OperationKind::DIAGNOSTIC_WRITE_COMMAND);
@@ -606,7 +606,7 @@ struct OperationRequest {
     return request;
   }
   /// Construct an arbitrary diagnostic command plus one CRC-protected word.
-  /// @param cmdWord Arbitrary 16-bit command word.
+  /// @param cmdWord Nonzero 16-bit command outside the managed command set.
   /// @param dataWord Data word appended with Sensirion CRC-8 by the driver.
   /// @return Diagnostic request; execution invalidates managed state.
   static OperationRequest diagnosticWriteWord(uint16_t cmdWord, uint16_t dataWord) {
@@ -640,7 +640,7 @@ struct Identity {
   uint16_t variantWord = 0; ///< Complete CRC-verified `get_sensor_variant` word.
 };
 
-/// Raw and decoded result of `READ_DATA_READY`.
+/// Raw and decoded readiness from a status read or sample operation.
 struct DataReadyStatus {
   uint16_t raw = 0; ///< Complete CRC-verified status word.
   bool ready = false; ///< `(raw & 0x07FF) != 0`.
@@ -719,10 +719,10 @@ struct HealthSnapshot {
   uint32_t lastProtocolErrorMs = 0; ///< Owner-clock time of latest protocol failure.
   Status lastProtocolError = Status::Ok(); ///< Latest protocol-layer failure.
   uint32_t totalOperationSuccess = 0; ///< Successful/no-data jobs this health session.
-  uint32_t totalOperationFailures = 0; ///< Other terminal jobs this health session.
+  uint32_t totalOperationFailures = 0; ///< Failed, timed-out, partial or indeterminate jobs.
   uint32_t totalOperationCancelled = 0; ///< Cancelled jobs this health session.
   uint32_t lastOperationErrorMs = 0; ///< Completion time of latest logical error.
-  Status lastOperationError = Status::Ok(); ///< Latest non-success operation status.
+  Status lastOperationError = Status::Ok(); ///< Latest failure or cancellation status.
   OperationId lastOperationErrorId = {}; ///< Identity correlated to logical error.
   OperationKind lastOperationErrorKind = OperationKind::NONE; ///< Kind correlated to error.
   OperationId lastOperationId = {}; ///< Identity of latest completion of any outcome.
@@ -730,15 +730,15 @@ struct HealthSnapshot {
 };
 
 /// Fixed result storage. Interpret members by `OperationResult::kind`:
-/// - sample operations -> `sample`
+/// - sample operations -> `dataReady` and, on success, `sample`
 /// - attach/identity/wake -> `identity`
 /// - sensor-variant read -> `identity` and the raw word in `value`
 /// - reinit/factory reset -> `identity` and reconciled `configuration`
 /// - setting reads -> their scalar member plus `configuration`
 /// - setting writes/configuration/persistence -> `configuration`
-/// - data-ready -> `dataReady`
+/// - data-ready -> `dataReady` and `boolValue`
 /// - temperature offset/FRC -> `signedValue`
-/// - altitude/pressure/ASC numeric/self-test -> `value`
+/// - altitude/pressure/ASC numeric/self-test/raw FRC -> `value`
 /// - ASC enabled -> `boolValue`
 /// - diagnostic reads and raw maintenance responses -> `rawWords`/`wordCount`
 struct OperationValue {
@@ -747,10 +747,11 @@ struct OperationValue {
   ConfigurationSnapshot configuration = {}; ///< Setting/config/persistence payload.
   DataReadyStatus dataReady = {}; ///< Data-ready payload.
   int32_t signedValue = 0; ///< Temperature offset in milli-degrees Celsius or FRC correction in ppm.
-  uint32_t value = 0; ///< Altitude m, pressure Pa, ASC target ppm, ASC period h, or raw self-test word.
-  uint16_t rawWords[3] = {}; ///< CRC-verified diagnostic/raw words.
+  uint32_t value = 0; ///< Altitude (m), pressure (Pa), ASC target (ppm), ASC period (h),
+                      ///< or the raw sensor variant, self-test or FRC response word.
+  uint16_t rawWords[3] = {}; ///< CRC-verified diagnostic, self-test or FRC words.
   uint8_t wordCount = 0; ///< Number of valid entries in `rawWords`.
-  bool boolValue = false; ///< ASC enabled read result.
+  bool boolValue = false; ///< ASC enabled state or `READ_DATA_READY` ready flag.
 };
 
 /// Exactly-once terminal record retained until consumed by matching identity.
@@ -850,14 +851,13 @@ public:
   /// @return Whether identity was verified in the current sensor epoch.
   bool isAttached() const { return _attached; }
   /// @return Passive transport-health state.
-  DriverState state() const { return _driverState; }
+  DriverState state() const { return _health.state; }
   /// @return Compatibility alias for `state()`.
   DriverState driverState() const { return state(); }
   /// Return passive transfer availability without probing the sensor.
   /// @return `true` in `READY` or `DEGRADED`; attachment is not implied.
   bool isOnline() const {
-    return _driverState == DriverState::READY ||
-           _driverState == DriverState::DEGRADED;
+    return state() == DriverState::READY || state() == DriverState::DEGRADED;
   }
   /// @return Ownership state of the single operation/result slot.
   OperationState operationState() const;
@@ -985,8 +985,7 @@ private:
   Status _writeCommand(uint16_t command, TransferIntent intent, uint32_t& nowMs,
                        uint8_t& callbacksRemaining, bool effectful = false);
   Status _writeCommandWithWord(uint16_t command, uint16_t word, uint32_t& nowMs,
-                               uint8_t& callbacksRemaining,
-                               bool effectful = false);
+                               uint8_t& callbacksRemaining);
   Status _readWords(uint16_t* words, uint8_t count, uint32_t& nowMs,
                     uint8_t& callbacksRemaining);
   Status _attemptTransfer(const uint8_t* writeData, size_t writeLength,
@@ -1026,7 +1025,6 @@ private:
   Config _config = {};
   bool _bound = false;
   bool _attached = false;
-  DriverState _driverState = DriverState::UNINIT;
   OperatingMode _operatingMode = OperatingMode::UNKNOWN;
   ModeEvidence _modeEvidence = ModeEvidence::UNKNOWN;
   bool _reconciliationRequired = true;

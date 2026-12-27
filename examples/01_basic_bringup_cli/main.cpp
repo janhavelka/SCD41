@@ -484,7 +484,7 @@ void processCommand(const String& line) {
       printStatus(app_driver::Status::Error(
           app_driver::Err::BUSY, "Sensor safety window active"));
     } else {
-      (void)i2c::scan();
+      i2c::scan();
     }
   } else if (head == "begin") {
     const app_driver::RuntimeSnapshot before = device.runtimeSnapshot();
@@ -675,7 +675,7 @@ void processCommand(const String& line) {
 }  // namespace
 
 void setup() {
-  log_begin(115200);
+  LOG_SERIAL.begin(115200);
   delay(50);
   LOGI("SCD41 owner-safe bring-up CLI");
   if (!board::initI2c()) {

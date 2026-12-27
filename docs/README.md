@@ -1,10 +1,7 @@
 # SCD41 Documentation
 
-This folder is intentionally small. The root README and examples remain the
-primary user documentation; files here hold stable reference material that is
-too detailed for the README.
-
-## Structure
+Start with the [driver README](../README.md) for setup and a C++ owner loop.
+Use these guides for the details.
 
 | File | Purpose |
 | --- | --- |
@@ -16,19 +13,13 @@ too detailed for the README.
 | [Hardware/HIL validation](validation/hardware-hil.md) | Hardware evidence rules and smoke-test matrix. |
 | [Feature coverage](validation/feature-coverage.md) | Datasheet v1.7 command-to-core/CLI/test matrix and remaining evidence. |
 
-In the source checkout, `docs/reports/CODE_AUDIT_RESOLUTION.md` retains
-commit-specific CI evidence from earlier reviews. It is excluded from release
-packages and does not validate subsequent changes or hardware. Closed audit
-discussions and progress logs live in git history; stable contracts remain in
-the guides above.
-
 ## Generated API Reference
 
 Public API Doxygen lives beside the declarations in `include/SCD41/`. Use a
-complete [source checkout](https://github.com/janhavelka/SCD41); installed
+complete [source checkout](https://github.com/janhavelka/SCD41). Installed
 library packages omit `Doxyfile`, generation/check scripts, and generated HTML.
 Run from the repository root with Python 3.11 and Doxygen on `PATH`. CI pins
-Doxygen 1.17.0; record `doxygen --version` with any local documentation result.
+Doxygen 1.17.0. Record `doxygen --version` with any local documentation result.
 
 ```bash
 python scripts/generate_version.py check
@@ -47,25 +38,12 @@ successful build. If version metadata is stale after intentionally changing
 checks and inspect the generated diff. Never edit `include/SCD41/Version.h`
 manually or disable documentation warnings to obtain a pass.
 
-## Documentation Policy
+## Maintaining the guides
 
-- Keep completed task prompts, generated extracts, progress logs, branch notes,
-  and dated audit reports out of `docs/`. A durable decision belongs in the
-  reference, integration, porting, or validation guide that owns it; the record
-  of when it was made belongs in `CHANGELOG.md` and git history.
-- Retain a hardware report only when it records an actual run needed as release
-  evidence. A file containing only `NOT RUN` entries is not evidence.
-- Runner output under `hil-results/` is ignored transient evidence. Promote only
-  a reviewed live-hardware record needed by release policy; discard dry-run and
-  failed setup residue after diagnosis.
-- Release packages exclude dated reports. Stable contracts and procedures
-  belong in the reference, integration, porting, and validation guides.
-- Keep public declarations documented in place. Put owner integration rules in
-  `integration/`, device facts in `reference/`, and uncertain facts or product
-  boundaries in `ASSUMPTIONS.md`.
-- Keep board-specific setup in examples or validation transcripts, not in the
-  core reference docs.
-- Do not claim ESP-IDF, HIL, or hardware validation without command output or
-  a recorded transcript.
-- EEPROM-writing and calibration-changing flows must remain opt-in and clearly
-  documented.
+Keep public API contracts beside their declarations. Update the guide that
+owns each procedure and record user-visible changes in [the changelog](../CHANGELOG.md).
+Keep completed prompts, working notes and closed reviews out of the documentation.
+
+Keep transient runner output in `hil-results/`. Retain dated reports only for
+reviewed, live hardware evidence needed for a release. A dry run or a successful
+build cannot establish a hardware result. See the [evidence requirements](validation/hardware-hil.md).

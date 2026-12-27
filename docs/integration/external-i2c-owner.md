@@ -45,7 +45,7 @@ SCD41::TransferResult transfer(const SCD41::TransferRequest& request,
                                void* user);
 ```
 
-One invocation means one physical attempt. The adapter must not retry. It must:
+Each invocation allows at most one physical attempt. The adapter must not retry.
 
 1. Validate its context and request before starting the controller.
 2. Use the fixed 7-bit address in `request.address`.
@@ -99,8 +99,9 @@ settings before attach succeeds.
 
 An MCU restart does not imply a sensor restart. Treat mode as unknown until the
 attach result establishes usable driver state. If the application interrupts
-the rail or bus during attach, cancel the host operation, restore the hardware,
-and start a new attach request.
+the rail or bus during attach, cancel active work and consume the retained
+result. Restore the hardware and observe any remaining command gate before
+starting a new attach request.
 
 ### 3. Start work
 
@@ -118,11 +119,10 @@ SCD41::Status status = sensor.start(
     SCD41::OperationRequest::make(kind), options, id);
 ```
 
-`start()` performs admission and validation only. It performs zero I2C. The
-accepted status is `IN_PROGRESS`; any other status means no operation was
-admitted. The
-assigned `OperationId` combines the caller request ID with a driver generation,
-which prevents a late result from being attributed to a reused request ID.
+`start()` performs admission and validation without I2C. Only `IN_PROGRESS`
+means the request was admitted. Retain the assigned `OperationId`, including
+both the caller request ID and driver generation, for cancellation and result
+collection.
 
 The deadline is immutable. It uses the same wrapping clock as poll and callback
 completion timestamps. Keep every operation horizon below half the 32-bit range.
@@ -168,16 +168,18 @@ Those are separate poll calls when the budget is one.
 
 ### 5. Consume the result
 
-When `progress.state == RESULT_PENDING`, consume the matching result:
+When `progress.state == SCD41::OperationState::RESULT_PENDING`, use the ID
+saved at admission.
 
 ```cpp
 SCD41::OperationResult result;
-SCD41::Status status = sensor.takeResult(progress.id, result);
+const SCD41::Status taken = sensor.takeResult(id, result);
 ```
 
-The result is delivered exactly once. A mismatched ID is stale and cannot drain
-another request's result. The next operation is admitted only after the retained
-result has been consumed.
+`taken.ok()` means the result was delivered. Inspect `result.status`,
+`result.outcome`, `result.effect`, and `result.reconciliationRequired` before
+using its payload. A mismatched ID is stale and cannot drain another request's
+result. Consume the retained result exactly once before starting more work.
 
 ### 6. Cancel or unbind
 
@@ -208,6 +210,8 @@ sensor safety gate continues to prevent early I2C.
 result. The application remains responsible for any desired stop command, bus
 shutdown, or rail change before or after unbinding. Because `end()` has no time
 argument, that result uses the last owner timestamp accepted by the driver.
+Consume any retained result before calling `begin()` again. Rebinding the same
+instance preserves the command gate.
 
 ## Operation classes and admission
 
@@ -218,9 +222,10 @@ argument, that result uses the last owner timestamp accepted by the driver.
 | `MAINTENANCE` | self-test, forced recalibration, persist settings, factory reset | explicit maintenance/factory window |
 | `DIAGNOSTIC` | CRC-checked diagnostic word read, command write, word write | controlled engineering access |
 
-`SCD41::limits(kind)` is authoritative for each kind. It publishes:
+`SCD41::SCD41::limits(kind)` publishes the bounds for each kind.
 
-- `maxCallbacks`: total transport attempts in the complete operation
+- `maxCallbacks`: maximum callback invocations for the operation, including
+  callbacks that report `NOT_STARTED`
 - `maxRetries`: internal retries; currently zero
 - `maxWaitMs`: worst-case wait budget after admission, including one guard
   tick per positive interval. It excludes transfer duration, owner latency
@@ -262,10 +267,10 @@ or 569 ms of waits. The maximum uses 1001 ms for the first interval.
 Every row has `maxRetries == 0`. These values are also available at runtime;
 code should use `limits()` rather than duplicating them in a scheduler.
 
-Managed command words are rejected from the diagnostic API. Unknown command
-words can still have unknown side effects, so even a diagnostic read command
-marks reconciliation required and invalidates managed mode/config evidence.
-Consume the diagnostic result, then run `ATTACH` before production work.
+The diagnostic API rejects managed command words. An unknown command can
+change the sensor even when a read follows. If the command is acknowledged
+or its effect is uncertain, the driver invalidates managed state. Consume
+the result and run `ATTACH` when `reconciliationRequired` is set.
 
 Typed `STOP_PERIODIC` is admitted only when the driver's reconciled mode is
 periodic or low-power periodic. Asking to stop while already idle is a zero-I2C
@@ -290,28 +295,30 @@ The owner must use both `OperationOutcome` and `EffectState`:
 | `FAILED` | Known failure without partial completion claim | apply product policy |
 | `CANCELLED` | Host stopped future phases | inspect effect and reconciliation |
 | `TIMED_OUT` | Immutable operation deadline expired | do not continue the old request |
-| `PARTIAL` | Some fields/stages completed | use completed mask only; reconcile remainder |
+| `PARTIAL` | A configuration read completed only some fields | use `completedFieldMask` to identify fields read by this operation |
 | `INDETERMINATE` | Hardware effect cannot be proven | do not blindly retry; reconcile or reattach |
 
-Effect states distinguish `NOT_ATTEMPTED`, `ATTEMPTED`, `ACKNOWLEDGED`,
-`VERIFIED`, and `UNKNOWN`. A successful bus write is acknowledged, not
-necessarily verified device state. Where readback is possible, verified cache
-state is published only after it succeeds.
+Effect states distinguish `NONE` (no effectful write semantics),
+`NOT_ATTEMPTED`, `ATTEMPTED`, `ACKNOWLEDGED`, `VERIFIED`, and `UNKNOWN`.
+An acknowledged write alone cannot verify the resulting device state.
+Where readback is possible, verified cache state is published only after it
+succeeds.
 
-Use `OperationResult::kind` to select the authoritative value member:
+Use `result.kind` to select the corresponding member of `result.value`.
 
 | Kind group | Result value |
 | --- | --- |
-| sample fetch/single shot | `sample` |
-| attach, identity, sensor variant, wake, reinit | `identity`; variant-only also uses raw `value` |
-| factory reset | `identity` and reconciled `configuration` |
+| sample fetch/single shot | `dataReady` and, on success, `sample` |
+| attach, identity, sensor variant, wake | `identity`; variant-only also uses raw `value` |
+| reinit, factory reset | `identity` and `configuration` with settings unverified until read back |
 | setting read | scalar member below plus `configuration` |
 | setting write, configuration read, persistence | `configuration` |
-| data-ready | `dataReady` |
-| temperature offset / forced recalibration | `signedValue` |
+| data-ready | `dataReady` and `boolValue` |
+| temperature offset | `signedValue` in milli-degrees Celsius |
+| forced recalibration | raw `value` and, on success, correction in `signedValue` (ppm) |
 | altitude, pressure, ASC numbers, self-test | `value` |
 | ASC enabled | `boolValue` |
-| diagnostic read / deferred maintenance response | `rawWords`, `wordCount` |
+| diagnostic read, self-test and forced recalibration | CRC-checked `rawWords` and `wordCount` |
 
 ## Cache and publication
 
@@ -323,8 +330,9 @@ Cache snapshots perform zero I2C. They are evidence, not commands.
   field can be both verified and dirty. Ambient pressure is a runtime override
   and never appears in `dirtyMask`. Persistence is rejected while a dirty field
   is unverified; reconcile it through typed readback or reapply first.
-- `persistenceIndeterminate` prevents an ambiguous EEPROM result from being
-  reported as known persisted state.
+- While `persistenceIndeterminate` is set, an admitted `PERSIST_SETTINGS`
+  ends as `INDETERMINATE` without attempting a write. Reattaching alone
+  leaves this flag set. A successful `REINIT` reloads the stored settings.
 - `runtimeSnapshot().reconciliationRequired` signals that normal publication or
   effectful commands should wait for reconciliation.
 - samples carry `sensorEpoch`, sequence, mode, timestamp, and validity flags.
@@ -342,8 +350,9 @@ fields once its sensor execution wait finishes, before identity verification.
 A cancellation or deadline at or after that wait also discards obsolete dirty
 fields, even when it bypasses the normal wait phase. Termination before the
 wait finishes retains dirty evidence. A failed verification does not restore
-those discarded changes. Existing
-`persistenceIndeterminate` remains set until reset/reinit verification succeeds.
+those discarded changes. Within the binding, `persistenceIndeterminate`
+remains set until reset/reinit verification succeeds. A fresh `begin()`
+clears the cache without establishing what is stored on the sensor.
 
 ## Retry and recovery policy
 

@@ -1,13 +1,10 @@
 # SCD41 Protocol Reference
 
-Source: Sensirion SCD4x datasheet, version 1.7, April 2025, from the
-[official SCD41 product page](https://sensirion.com/products/catalog/SCD41?show_inventory=SCD41-D-R2),
-plus this repository's command table. The local vendor PDF is
-`docs/reference/vendor/SCD41_datasheet.pdf` and is deliberately synchronized
-to that current vendor revision.
-
-The vendor download and local PDF were byte-identical when checked on
-2026-10-03 (SHA-256 `9bbb142d27ba1b92f6701d88a3994c99b1b6a79f2036d022076f74cadc1a3f86`).
+This reference uses the bundled [Sensirion SCD4x datasheet, version 1.7,
+April 2025](vendor/SCD41_datasheet.pdf) from the
+[SCD41 product page](https://sensirion.com/products/catalog/SCD41?show_inventory=SCD41-D-R2)
+and this repository's command table. The bundled PDF has SHA-256
+`9bbb142d27ba1b92f6701d88a3994c99b1b6a79f2036d022076f74cadc1a3f86`.
 All 30 command forms in Table 9 (29 distinct opcodes) are exposed by typed
 operations; pressure get/set share an opcode.
 
@@ -68,8 +65,10 @@ accuracy remain physical validation tasks.
 
 ## Performance Summary
 
-Default conditions are 25 C, 50 %RH, 1013 mbar, periodic measurement, and
-3.3 V supply unless stated otherwise.
+Table 1 gives CO2 performance at 25 C, 50 %RH, 1013 mbar, continuous
+periodic measurement, and 3.3 V unless stated otherwise. The humidity and
+temperature specifications in Tables 2 and 3 require the correct temperature
+offset for the assembled device.
 
 | Signal | Range / Condition | Typical Specification |
 | --- | --- | --- |
@@ -157,10 +156,12 @@ Command plus one data word:
 S 0x62-W ACK cmd_msb ACK cmd_lsb ACK data_msb ACK data_lsb ACK crc ACK P
 ```
 
-Read after command execution:
+For a one-word response, the controller sends a NACK after the CRC byte
+(section 3.4, Figure 2). For multiple words, acknowledge each intermediate
+CRC and send the NACK only after the final CRC.
 
 ```text
-S 0x62-R ACK data_msb ACK data_lsb ACK crc ACK ... P
+S 0x62-R ACK data_msb ACK data_lsb ACK crc NACK P
 ```
 
 Many reads are split by design: write the command, wait the command execution
@@ -194,14 +195,14 @@ Command words are not followed by CRC. The vendor CRC example gives
 
 ## Timing Rules
 
-The table gives nominal device times and the driver's minimum spacing.
+The table gives maximum device execution times and the driver's minimum spacing.
 Power-up starts at the supply threshold (§3.1 and Table 7). The owner starts
 attach after reaching that threshold. For stop and serial number readout,
 see Tables 12 and 27 respectively.
 
 | Rule | Timing |
 | --- | --- |
-| Power-up settle before first command | up to 30 ms |
+| Power-up time after the supply threshold | up to 30 ms |
 | Minimum command spacing enforced by this driver | at least 1 ms |
 | Short command execution | 1 ms |
 | Stop periodic settle | 500 ms |
@@ -225,9 +226,9 @@ During command execution the sensor may NACK read attempts. The driver models
 these delays as observable, zero-I2C pending phases driven by caller polling,
 not hidden waits or early read retries.
 
-The `wake_up` command can NACK while still waking the sensor. Attach
-reconciliation may also see a stop-command NACK when periodic mode was not
-active. The driver marks only these expected attempts with
+The sensor does not acknowledge `wake_up` (section 3.11.4). Attach
+reconciliation also tolerates a stop-command NACK when the previous mode is
+unknown. The driver marks only these expected attempts with
 `TransferIntent::EXPECTED_WRITE_NACK`. A generic transport NACK is accepted in
 a marked phase because common controllers do not expose address/data NACK
 precision. Timeout, bus fault, short transfer, and generic non-NACK failure
@@ -284,11 +285,14 @@ warm-up/publication filter is application policy.
 | 1 | Temperature | `-45 + 175 * raw / 65535` C |
 | 2 | Relative humidity | `100 * raw / 65535` %RH |
 
-Fixed-point conversions used by this library:
+The driver rounds each scaled value to the nearest integer. The following
+C++ expressions take unsigned 16-bit words `rawT` and `rawRH`.
 
 ```cpp
-temperature_mdegC = round(175000 * raw / 65535) - 45000;
-humidity_milliPct = round(100000 * raw / 65535);
+const int32_t temperatureMilliC =
+    static_cast<int32_t>((175000ULL * rawT + 32767ULL) / 65535ULL) - 45000;
+const uint32_t humidityMilliPercent =
+    static_cast<uint32_t>((100000ULL * rawRH + 32767ULL) / 65535ULL);
 ```
 
 The 64-bit intermediates preserve the datasheet denominator exactly, including
@@ -334,9 +338,13 @@ is still a protocol failure and must not enter a verified cache.
 
 ## Command Summary
 
+Table 9 gives a 1 ms execution time for commands marked `short`. Neither
+periodic start has a specified execution time. The driver applies its minimum
+spacing to both starts.
+
 | Command | Code | Response / Data | Execution | Periodic Allowed |
 | --- | --- | --- | --- | --- |
-| `start_periodic_measurement` | `0x21B1` | none | short | no |
+| `start_periodic_measurement` | `0x21B1` | none | unspecified | no |
 | `read_measurement` | `0xEC05` | 3 words | short | yes |
 | `stop_periodic_measurement` | `0x3F86` | none | 500 ms | yes |
 | `set_temperature_offset` | `0x241D` | 1 word write | short | no |
@@ -345,12 +353,12 @@ is still a protocol failure and must not enter a verified cache.
 | `get_sensor_altitude` | `0x2322` | 1 word | short | no |
 | `set_ambient_pressure` | `0xE000` | 1 word write | short | yes |
 | `get_ambient_pressure` | `0xE000` | 1 word | short | yes |
-| `perform_forced_recalibration` | `0x362F` | 1 word result | 400 ms | no |
+| `perform_forced_recalibration` | `0x362F` | 1 target word written, 1 correction word returned | 400 ms | no |
 | `set_automatic_self_calibration_enabled` | `0x2416` | 1 word write | short | no |
 | `get_automatic_self_calibration_enabled` | `0x2313` | 1 word | short | no |
 | `set_automatic_self_calibration_target` | `0x243A` | 1 word write | short | no |
 | `get_automatic_self_calibration_target` | `0x233F` | 1 word | short | no |
-| `start_low_power_periodic_measurement` | `0x21AC` | none | short | no |
+| `start_low_power_periodic_measurement` | `0x21AC` | none | unspecified | no |
 | `get_data_ready_status` | `0xE4B8` | 1 word | short | yes |
 | `persist_settings` | `0x3615` | none | 800 ms | no |
 | `get_serial_number` | `0x3682` | 3 words | short | no |
@@ -365,7 +373,7 @@ is still a protocol failure and must not enter a verified cache.
 | `measure_single_shot` | `0x219D` | deferred measurement | 5000 ms | no |
 | `measure_single_shot_rht_only` | `0x2196` | deferred RHT sample | 50 ms | no |
 | `power_down` | `0x36E0` | none | short | no |
-| `wake_up` | `0x36F6` | expected NACK possible | 30 ms settle | no |
+| `wake_up` | `0x36F6` | NACK expected | 30 ms settle | no |
 
 ## Calibration And Persistence
 
@@ -431,5 +439,5 @@ is still a protocol failure and must not enter a verified cache.
 - Typed stop-periodic is rejected without I2C when the reconciled mode is
   already idle. Only attach uses stop with expected-NACK semantics because its
   purpose is to reconcile an unknown retained hardware mode.
-- `SCD41::limits(OperationKind)` publishes the bounded callback, retry, sensor
+- `SCD41::SCD41::limits(OperationKind)` publishes the bounded callback, retry, sensor
   wait, nonvolatile, and destructive contract for every operation.

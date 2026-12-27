@@ -6,21 +6,12 @@ Thanks for contributing to this repository.
 
 1. Fork the repository.
 2. Create a focused branch: `git checkout -b feature/my-change`.
-3. Keep device behavior aligned with `docs/reference/scd41-protocol.md`.
-4. Run the repository checks that apply to your change:
-   - `python tools/check_core_timing_guard.py`
-   - `python tools/check_repository_hygiene.py`
-   - `python tools/check_cli_contract.py`
-   - `python tools/check_idf_example_contract.py`
-   - `python tools/test_scd41_hil_runner.py`
-   - `python tools/scd41_hil_runner.py --parser-self-test`
-   - `python scripts/generate_version.py check`
-   - `.\scripts\pio.cmd test -e native`
-   - `.\scripts\pio.cmd run -e esp32s3dev`
-   - `.\scripts\pio.cmd run -e esp32s2dev`
-   - `doxygen Doxyfile`
-   - The `native_ubsan` environment runs in Ubuntu CI; do not invoke it through
-     the Windows wrapper because the supported MinGW package lacks `libubsan`.
+3. Check device behavior against the [protocol reference](docs/reference/scd41-protocol.md).
+4. Run the relevant [repository checks](README.md#examples-and-validation).
+   Start with the [native tests](test/README.md) for driver changes.
+   On Windows, use `.\scripts\pio.cmd test -e native` with the existing
+   VS Code-managed PlatformIO installation. Ubuntu CI also runs
+   `native_ubsan`, which requires a compiler with the UBSan runtime.
 5. Update `CHANGELOG.md` and package docs when behavior or metadata changes.
 6. Commit with a clear message and open a Pull Request.
 
@@ -28,9 +19,9 @@ Thanks for contributing to this repository.
 
 ### Source Of Truth
 
-- Device behavior comes from `docs/reference/scd41-protocol.md` first.
-- If the datasheet is ambiguous, follow the strongest existing family pattern and document the assumption in `ASSUMPTIONS.md`.
-- Do not present undocumented SCD41 behavior as certain.
+- Verify device behavior against the [bundled datasheet](docs/reference/vendor/SCD41_datasheet.pdf).
+  Cite the relevant section or table when updating the protocol reference.
+- Record uncertain behavior and application policy in [ASSUMPTIONS.md](ASSUMPTIONS.md).
 
 ### Code Style
 

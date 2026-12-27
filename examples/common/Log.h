@@ -23,10 +23,6 @@
 #define LOG_COLOR_YELLOW "\033[33m"
 #define LOG_COLOR_CYAN   "\033[36m"
 
-inline void log_begin(unsigned long baud = 115200) {
-  LOG_SERIAL.begin(baud);
-}
-
 #define LOG_PRINT_WITH_TAG(tagColor, tag, fmt, ...) \
   LOG_SERIAL.printf(tagColor "[" tag "]" LOG_COLOR_RESET " " fmt "\n", ##__VA_ARGS__)
 

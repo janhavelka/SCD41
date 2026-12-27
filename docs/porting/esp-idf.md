@@ -44,10 +44,14 @@ registers `src/SCD41.cpp` and `include/` under the fixed name the example's
 
 ## Create the application-owned bus
 
-Use the current ESP-IDF master API:
+Use the ESP-IDF 6 master API. The snippets assume the application supplies
+`boardSda` and `boardScl` as `gpio_num_t` values.
 
 ```cpp
 #include <driver/i2c_master.h>
+#include <esp_err.h>
+#include <esp_timer.h>
+#include "SCD41/SCD41.h"
 
 i2c_master_bus_handle_t bus = nullptr;
 i2c_master_dev_handle_t device = nullptr;
@@ -185,7 +189,7 @@ framework or version with its own adapter that preserves this same contract.
 
 ## Owner-task loop
 
-Bind without I2C:
+Bind without I2C. Keep the context and device alive while the sensor is bound.
 
 ```cpp
 IdfI2cContext context{device, SCD41::cmd::I2C_ADDRESS};
@@ -201,8 +205,8 @@ ESP_ERROR_CHECK(sensor.begin(config).ok() ? ESP_OK : ESP_FAIL);
 The accepted transfer-timeout range is 1-1000 ms. The shared-bus owner should
 normally choose a much smaller bound based on its queue/service latency.
 
-Submit typed work with an explicit deadline, then advance it only from the bus
-owner:
+Once the supply has reached the power-up threshold, submit a single attach
+request from the bus owner. Use a fresh nonzero ID for subsequent requests.
 
 ```cpp
 const auto request =
@@ -211,7 +215,7 @@ const auto limits = SCD41::SCD41::limits(request.kind);
 const uint32_t nowMs = idfNowMs();
 
 SCD41::OperationOptions options;
-options.requestId = requestId++;
+options.requestId = 1U;
 options.nowMs = nowMs;
 options.deadlineMs = nowMs + limits.maxWaitMs +
     static_cast<uint32_t>(limits.maxCallbacks) * config.transferTimeoutMs +
@@ -219,26 +223,35 @@ options.deadlineMs = nowMs + limits.maxWaitMs +
 
 SCD41::OperationId id;
 SCD41::Status status = sensor.start(request, options, id);
-if (!status.inProgress()) {
-  // Admission failed; no I2C occurred.
-  return;
-}
+```
 
-for (;;) {
-  const SCD41::PollResult progress = sensor.poll(idfNowMs(), 1);
-  if (progress.state == SCD41::OperationState::RESULT_PENDING) {
-    SCD41::OperationResult result;
-    (void)sensor.takeResult(progress.id, result);
-    break;
+Only `status.inProgress()` means the request was admitted. On admission,
+retain `id` and advance the request once per scheduled owner turn.
+
+```cpp
+const auto progress = sensor.poll(idfNowMs(), 1);
+if (progress.state == SCD41::OperationState::RESULT_PENDING) {
+  SCD41::OperationResult result;
+  const auto taken = sensor.takeResult(id, result);
+  if (!taken.ok()) {
+    // Report the collection error. A mismatched ID leaves the result pending.
+  } else if (result.outcome != SCD41::OperationOutcome::SUCCEEDED) {
+    // Report result.status and inspect result.effect and reconciliationRequired.
+  } else {
+    // Attach succeeded. The verified identity is in result.value.identity.
   }
-  // A real owner schedules other bus work and wakes at progress.nextDueMs.
-  vTaskDelay(1); // At least one RTOS tick, including a 100 Hz tick configuration.
+} else if (progress.status.inProgress()) {
+  // Schedule the next owner turn at progress.nextDueMs.
+} else {
+  // Report unexpected state or a poll error such as a backward owner clock.
 }
 ```
 
-The example's delay is application scheduling, not library behavior. A shared
-bus owner should use its normal deadline/queue mechanism instead of a dedicated
-sensor loop.
+Other devices can use the bus during sensor waits. Before the next admission,
+check `runtimeSnapshot().nextSafeCommandValid` and observe `nextSafeCommandMs`
+when valid. Compare wrapping times on the same clock as `idfNowMs()`. See the
+[owner guide](../integration/external-i2c-owner.md#lifecycle) for cancellation
+and rebind rules.
 
 ## Native CLI boundary
 

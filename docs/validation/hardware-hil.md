@@ -58,7 +58,9 @@ python tools/scd41_hil_runner.py --dry-run --include-destructive --skip-safe `
 ```
 
 Before a live run, build and flash the selected example for the actual board,
-and retain the build output. Verify the matching example configuration against
+and retain the build output. Keep Arduino's default `LOG_LEVEL=2` so the
+scanner prints the final device count required by the runner.
+Verify the matching example configuration against
 the wiring: Arduino uses `examples/common/BoardConfig.h`; native ESP-IDF uses
 `SCD41_IDF_I2C_SDA`, `SCD41_IDF_I2C_SCL`, and `SCD41_IDF_I2C_FREQ_HZ` in
 `examples/idf/basic/main/main.cpp`. Both default to SDA GPIO8, SCL GPIO9, and
@@ -146,9 +148,11 @@ effect during measurements.
 
 The authoritative list is the `SAFE_STEPS` table in
 [`tools/scd41_hil_runner.py`](https://github.com/janhavelka/SCD41/blob/main/tools/scd41_hil_runner.py)
-at the checked-out revision; the runner
-executes exactly that table, including its settle waits. To reproduce it by
-hand, issue these commands in order:
+in your checkout. The runner waits 0.25 s before each step except the two
+periodic reads marked below. When running by hand, wait for the CLI's
+startup attach to finish, then issue the commands in order. Allow each
+command or workflow to finish and respect any remaining `next_safe` gate
+shown by `status` before starting more I2C work.
 
 ```text
 help
@@ -166,7 +170,7 @@ stress 5
 stress_mix 2
 dataready
 periodic on
-# wait at least 5 s
+# wait 6 s
 read
 sample
 periodic off
@@ -174,7 +178,7 @@ status
 single full
 single rht
 periodic lp
-# wait at least 30 s
+# wait 31 s
 read
 periodic off
 sleep
@@ -274,16 +278,16 @@ exceptions in the safe/configuration/soak groups.
 
 | Gate | Procedure | Required observation |
 | --- | --- | --- |
-| Unknown retained mode | Leave the sensor in periodic mode, restart only the MCU, then issue `begin` | attach reconciles without assuming sensor reset; result identity is new and final mode/evidence is explicit |
+| Unknown retained mode | Leave the sensor in periodic mode, restart only the MCU, and capture the CLI's automatic startup attach | attach reconciles without assuming sensor reset. Confirm a fresh identity read and explicit final mode evidence |
 | Active-operation MCU restart | Restart MCU during stop, single-shot wait, or maintenance wait while sensor rail remains powered | new firmware does not publish the abandoned request; attach reconciles before normal work |
 | Shared-bus load | Run other known devices through the same owner with the configured SCD41 callback budget | no SCD41 poll exceeds its callback budget; other devices continue to receive service |
-| Generic expected NACK | Use the normal ESP-IDF adapter, which does not invent address/data NACK precision | wake and attach convergence succeed only for generic NACK in marked wake/stop reconciliation phases; health records expected NACK separately |
-| Sensor hot-unplug | Disconnect SCD41 between operation phases | bounded terminal failure/indeterminate result; no unbounded poll or silent success; other bus devices recover by owner policy |
+| Generic expected NACK | Use the normal ESP-IDF adapter, which does not invent address/data NACK precision | generic NACK is accepted only in marked wake/stop reconciliation phases and counted separately. Identity verification must still succeed |
+| Sensor hot-unplug | Disconnect SCD41 after a read command and before fetching its response | bounded terminal failure with no new sample or identity. Other bus devices recover by owner policy |
 | Sensor hot-replug | Reconnect after a failed operation and submit a new attach ID | old result cannot be republished; new attach restores verified identity/state |
-| Rail interruption | Cut the sensor rail after an effectful write attempt and before readback | result remains cancelled, timed out, partial, or indeterminate as evidence permits; cache is not reported verified |
-| Deadline boundary | Delay owner polling through the operation deadline | old operation terminates timed out and cannot issue later I2C under that ID |
+| Rail interruption | Cut the sensor rail after a setting write attempt and before readback | check the terminal status, effect, and reconciliation flag. The affected field must remain unverified |
+| Deadline boundary | Delay owner polling through the operation deadline | `TIMEOUT` status and no later I2C under that ID. A configuration read with completed fields reports `PARTIAL` |
 | Cancellation boundary | Cancel before first transfer, during a zero-I2C wait, and after an acknowledged write | cancellation performs no I2C; effect/reconciliation fields differ conservatively by stage |
-| CRC corruption | Fixture or proxy corrupts each response word position | `CRC_MISMATCH`, no partial sample/config publication, protocol telemetry increments |
+| CRC corruption | Fixture or proxy corrupts each response word position | `CRC_MISMATCH` and increased protocol/CRC counters. No partial sample. A configuration read reports earlier completed fields in `completedFieldMask` and excludes the corrupt field |
 | Short transfer | Fixture returns fewer bytes than requested | explicit short-transfer failure and no parse of missing data |
 
 For hot-plug or rail interruption, protect the board and sensor against unsafe
@@ -291,7 +295,12 @@ connector transients. Use a fixture designed for controlled switching.
 
 ## Soak gates
 
-The runner can append a bounded acquisition group after the safe sequence:
+The runner can append a bounded acquisition group after the safe sequence.
+Review the fixture's ASC settings before choosing single-shot mode. The
+runner waits only 0.25 s before each full shot. With ASC enabled, intervals shorter
+than five minutes reduce calibration-history EEPROM lifetime proportionally
+and change the elapsed time between corrections (datasheet section 3.11).
+The runner leaves ASC policy to the operator.
 
 ```powershell
 # At least 31 minutes of periodic sample waits, plus the safe sequence.
@@ -326,9 +335,9 @@ sensor-only soak does not prove shared-bus scheduling.
 
 ## Maintenance and destructive gates
 
-The default runner refuses these commands. They require explicit operator
-approval, known starting settings, suitable gas/reference conditions, and a
-transcript:
+The default sequence omits the following commands. They require explicit
+operator approval, known starting settings, and a transcript. FRC also
+requires suitable gas and reference conditions.
 
 - `frc confirm <reference_ppm>`
 - `persist confirm`

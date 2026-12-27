@@ -10,6 +10,7 @@ import pathlib
 import sys
 import tempfile
 import types
+from dataclasses import replace
 from unittest import mock
 
 
@@ -391,7 +392,7 @@ def test_late_serial_response_cannot_pass_an_expired_deadline() -> None:
         transcript = []
         with mock.patch.object(hil.time, "monotonic", clock.monotonic):
             matched, output = hil.read_until_match(
-                serial, hil.re.compile(version_step.expect), deadline, idle, transcript, version_step)
+                serial, replace(version_step, timeout_s=deadline), idle, transcript)
         assert_equal(matched, expected_match, "complete response must arrive before both deadlines")
         assert_equal("".join(transcript), output, "late response remains available as failure evidence")
         assert_true("SCD41 version=" in output, "timeout cannot discard the received bytes")
@@ -400,7 +401,7 @@ def test_late_serial_response_cannot_pass_an_expired_deadline() -> None:
     serial.read = mock.Mock(side_effect=OSError("serial disconnected"))
     try:
         with mock.patch.object(hil.time, "monotonic", return_value=0.0):
-            hil.read_until_match(serial, hil.re.compile(version_step.expect), 0.01, 0.01, [], version_step)
+            hil.read_until_match(serial, replace(version_step, timeout_s=0.01), 0.01, [])
     except OSError:
         pass
     else:
@@ -708,7 +709,7 @@ def test_input_bounds_stale_input_and_short_writes() -> None:
     serial = ChunkSerial([])
     serial.write = lambda payload: len(payload) - 1
     try:
-        hil.run_step(serial, hil.replace(hil.SAFE_STEPS[1], settle_s=0), 1, [])
+        hil.run_step(serial, replace(hil.SAFE_STEPS[1], settle_s=0), 1, [])
     except hil.RunnerError as exc:
         assert_true("incomplete" in str(exc), "short write reported")
     else:

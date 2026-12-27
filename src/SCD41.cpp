@@ -45,25 +45,6 @@ uint64_t serialNumberFromWords(const uint16_t words[3]) {
          static_cast<uint64_t>(words[2]);
 }
 
-bool isReadKind(OperationKind kind) {
-  switch (kind) {
-    case OperationKind::READ_IDENTITY:
-    case OperationKind::READ_SENSOR_VARIANT:
-    case OperationKind::READ_DATA_READY:
-    case OperationKind::READ_TEMPERATURE_OFFSET:
-    case OperationKind::READ_SENSOR_ALTITUDE:
-    case OperationKind::READ_AMBIENT_PRESSURE:
-    case OperationKind::READ_ASC_ENABLED:
-    case OperationKind::READ_ASC_TARGET:
-    case OperationKind::READ_ASC_INITIAL_PERIOD:
-    case OperationKind::READ_ASC_STANDARD_PERIOD:
-    case OperationKind::READ_CONFIGURATION:
-      return true;
-    default:
-      return false;
-  }
-}
-
 bool isManagedCommand(uint16_t command) {
   switch (command) {
     case cmd::CMD_START_PERIODIC_MEASUREMENT:
@@ -99,21 +80,6 @@ bool isManagedCommand(uint16_t command) {
     default:
       return false;
   }
-}
-
-uint16_t fieldAt(uint8_t index) {
-  static constexpr ConfigurationField FIELDS[] = {
-      ConfigurationField::TEMPERATURE_OFFSET,
-      ConfigurationField::SENSOR_ALTITUDE,
-      ConfigurationField::AMBIENT_PRESSURE,
-      ConfigurationField::ASC_ENABLED,
-      ConfigurationField::ASC_TARGET,
-      ConfigurationField::ASC_INITIAL_PERIOD,
-      ConfigurationField::ASC_STANDARD_PERIOD,
-  };
-  return index < (sizeof(FIELDS) / sizeof(FIELDS[0]))
-             ? configurationFieldMask(FIELDS[index])
-             : 0U;
 }
 
 OperationKind readKindAt(uint8_t index) {
@@ -157,7 +123,6 @@ Status SCD41::begin(const Config& config) {
   _config = config;
   _bound = true;
   _attached = false;
-  _driverState = DriverState::READY;
   _operatingMode = OperatingMode::UNKNOWN;
   _modeEvidence = ModeEvidence::UNKNOWN;
   _reconciliationRequired = true;
@@ -179,7 +144,6 @@ Status SCD41::begin(const Config& config) {
 
 PollResult SCD41::poll(uint32_t nowMs, uint8_t maxCallbacks) {
   PollResult result;
-  result.state = operationState();
   const bool ownerClockOk =
       !_lastOwnerNowValid || _timeReached(nowMs, _lastOwnerNowMs);
   if (ownerClockOk) {
@@ -194,21 +158,19 @@ PollResult SCD41::poll(uint32_t nowMs, uint8_t maxCallbacks) {
     return result;
   }
   if (!_activeValid) {
-    result.status = Status::Ok();
     return result;
   }
 
+  result.state = OperationState::ACTIVE;
   result.id = _active.id;
   result.kind = _active.request.kind;
   if (!ownerClockOk) {
-    result.state = OperationState::ACTIVE;
     result.status =
         Status::Error(Err::INVALID_PARAM, "Owner clock moved backwards");
     result.nextDueMs = _nextPollDueMs();
     return result;
   }
   uint8_t callbacksRemaining = maxCallbacks;
-  const uint8_t callbacksBefore = callbacksRemaining;
   uint32_t driverNowMs = nowMs;
   if (_timeReached(driverNowMs, _active.deadlineMs)) {
     _finishOperationFailure(
@@ -248,22 +210,13 @@ PollResult SCD41::poll(uint32_t nowMs, uint8_t maxCallbacks) {
     }
   }
 
-  result.callbacksUsed = static_cast<uint8_t>(callbacksBefore - callbacksRemaining);
+  result.callbacksUsed = static_cast<uint8_t>(maxCallbacks - callbacksRemaining);
   if (_terminalValid) {
     result.state = OperationState::RESULT_PENDING;
-    result.id = _terminal.id;
-    result.kind = _terminal.kind;
     result.status = _terminal.status;
-    result.nextDueMs = 0;
-  } else if (_activeValid) {
-    result.state = OperationState::ACTIVE;
-    result.id = _active.id;
-    result.kind = _active.request.kind;
+  } else {
     result.status = Status::Error(Err::IN_PROGRESS, "Operation active");
     result.nextDueMs = _nextPollDueMs();
-  } else {
-    result.state = OperationState::IDLE;
-    result.status = Status::Ok();
   }
   return result;
 }
@@ -362,7 +315,6 @@ void SCD41::end() {
   }
   _bound = false;
   _attached = false;
-  _driverState = DriverState::UNINIT;
   _operatingMode = OperatingMode::UNKNOWN;
   _modeEvidence = ModeEvidence::UNKNOWN;
   _reconciliationRequired = true;
@@ -385,7 +337,7 @@ RuntimeSnapshot SCD41::runtimeSnapshot() const {
   RuntimeSnapshot snapshot;
   snapshot.bound = _bound;
   snapshot.attached = _attached;
-  snapshot.driverState = _driverState;
+  snapshot.driverState = state();
   snapshot.operatingMode = _operatingMode;
   snapshot.modeEvidence = _modeEvidence;
   snapshot.operationState = operationState();
@@ -840,20 +792,8 @@ Status SCD41::_beginOperation(const OperationRequest& request,
     _active.nextDueMs = options.nowMs + guardedWaitMs(_config.powerUpDelayMs);
   } else if (request.kind == OperationKind::FETCH_SAMPLE) {
     _active.phase = OperationPhase::SEND_READY_COMMAND;
-  } else if (request.kind == OperationKind::SINGLE_SHOT ||
-             request.kind == OperationKind::SINGLE_SHOT_RHT_ONLY ||
-             _isMaintenance(request.kind) || _isDiagnostic(request.kind) ||
-             _isSettingWrite(request.kind) ||
-             request.kind == OperationKind::START_PERIODIC ||
-             request.kind == OperationKind::START_LOW_POWER_PERIODIC ||
-             request.kind == OperationKind::STOP_PERIODIC ||
-             request.kind == OperationKind::POWER_DOWN ||
-             request.kind == OperationKind::WAKE_UP) {
-    _active.phase = OperationPhase::SEND_COMMAND;
-  } else if (isReadKind(request.kind)) {
-    _active.phase = OperationPhase::SEND_COMMAND;
   } else {
-    return Status::Error(Err::UNSUPPORTED, "Unsupported operation");
+    _active.phase = OperationPhase::SEND_COMMAND;
   }
 
   if (request.kind == OperationKind::SET_TEMPERATURE_OFFSET) {
@@ -880,9 +820,9 @@ Status SCD41::_step(uint32_t& nowMs, uint8_t& callbacksRemaining) {
   if (_timeReached(nowMs, _active.deadlineMs)) {
     return Status::Error(Err::TIMEOUT, "Operation deadline expired");
   }
-  if (_nextSafeCommandValid && !_timeReached(nowMs, _nextSafeCommandMs)) {
-    _active.nextDueMs = _nextSafeCommandMs;
-    return Status::Error(Err::IN_PROGRESS, "Sensor busy window active");
+  const Status spacing = _checkCommandSpacing(nowMs);
+  if (!spacing.ok()) {
+    return spacing;
   }
 
   const OperationKind kind = _active.request.kind;
@@ -921,7 +861,6 @@ Status SCD41::_stepAttach(uint32_t& nowMs, uint8_t& callbacksRemaining) {
     case OperationPhase::SEND_WAKE:
       status = _writeCommand(cmd::CMD_WAKE_UP, TransferIntent::EXPECTED_WRITE_NACK,
                              nowMs, callbacksRemaining, true);
-      if (status.inProgress()) return status;
       if (!status.ok()) return status;
       _active.effect = effectFromWakeAttempt(_lastTransferDisposition);
       // A wake command can have taken effect even though its expected NACK is
@@ -943,7 +882,6 @@ Status SCD41::_stepAttach(uint32_t& nowMs, uint8_t& callbacksRemaining) {
       status = _writeCommand(cmd::CMD_STOP_PERIODIC_MEASUREMENT,
                              TransferIntent::EXPECTED_WRITE_NACK, nowMs,
                              callbacksRemaining, true);
-      if (status.inProgress()) return status;
       if (!status.ok()) return status;
       _active.phase = OperationPhase::WAIT_STOP;
       _active.nextDueMs = _nextSafeCommandMs;
@@ -959,7 +897,6 @@ Status SCD41::_stepAttach(uint32_t& nowMs, uint8_t& callbacksRemaining) {
     case OperationPhase::SEND_READ_COMMAND:
       status = _writeCommand(cmd::CMD_GET_SERIAL_NUMBER, TransferIntent::NORMAL,
                              nowMs, callbacksRemaining);
-      if (status.inProgress()) return status;
       if (!status.ok()) return status;
       _active.phase = OperationPhase::WAIT_EXECUTION;
       _active.nextDueMs = _nextSafeCommandMs;
@@ -977,7 +914,6 @@ Status SCD41::_stepAttach(uint32_t& nowMs, uint8_t& callbacksRemaining) {
     case OperationPhase::READ_RESPONSE: {
       uint16_t words[3] = {};
       status = _readWords(words, 3, nowMs, callbacksRemaining);
-      if (status.inProgress()) return status;
       if (!status.ok()) return status;
       _workingValue.identity.serialNumber = serialNumberFromWords(words);
       _active.fieldIndex = 1U;
@@ -990,7 +926,6 @@ Status SCD41::_stepAttach(uint32_t& nowMs, uint8_t& callbacksRemaining) {
       status = _writeCommand(cmd::CMD_GET_SENSOR_VARIANT,
                              TransferIntent::NORMAL, nowMs,
                              callbacksRemaining);
-      if (status.inProgress()) return status;
       if (!status.ok()) return status;
       _active.phase = OperationPhase::WAIT_EXECUTION;
       _active.nextDueMs = _nextSafeCommandMs;
@@ -999,7 +934,6 @@ Status SCD41::_stepAttach(uint32_t& nowMs, uint8_t& callbacksRemaining) {
     case OperationPhase::READ_VERIFY_RESPONSE: {
       uint16_t variantWord = 0U;
       status = _readWords(&variantWord, 1, nowMs, callbacksRemaining);
-      if (status.inProgress()) return status;
       if (!status.ok()) return status;
       const SensorVariant variant = _variantFromVariantWord(variantWord);
       const uint64_t serialNumber = _workingValue.identity.serialNumber;
@@ -1057,7 +991,6 @@ Status SCD41::_stepReadLike(uint32_t& nowMs, uint8_t& callbacksRemaining) {
     case OperationPhase::SEND_COMMAND:
       status = _writeCommand(_readCommandFor(readKind), TransferIntent::NORMAL,
                              nowMs, callbacksRemaining);
-      if (status.inProgress()) return status;
       if (!status.ok()) return status;
       _active.phase = OperationPhase::WAIT_EXECUTION;
       _active.nextDueMs = _nextSafeCommandMs;
@@ -1077,16 +1010,7 @@ Status SCD41::_stepReadLike(uint32_t& nowMs, uint8_t& callbacksRemaining) {
       uint16_t words[3] = {};
       const uint8_t count = readKind == OperationKind::READ_IDENTITY ? 3U : 1U;
       status = _readWords(words, count, nowMs, callbacksRemaining);
-      if (status.inProgress()) return status;
-      if (!status.ok()) {
-        if (_active.request.kind == OperationKind::READ_CONFIGURATION &&
-            _active.completedFieldMask != 0U) {
-          _workingValue.configuration = _configuration;
-          _finishOperation(OperationOutcome::PARTIAL, EffectState::NONE, status, nowMs);
-          return Status::Ok();
-        }
-        return status;
-      }
+      if (!status.ok()) return status;
 
       if (readKind == OperationKind::READ_IDENTITY) {
         _workingValue.identity.serialNumber = serialNumberFromWords(words);
@@ -1137,32 +1061,19 @@ Status SCD41::_stepReadLike(uint32_t& nowMs, uint8_t& callbacksRemaining) {
           _configuration.verifiedMask &=
               static_cast<uint16_t>(~fieldMask);
           _recordProtocolFailure(validation, nowMs);
-          if (_active.request.kind == OperationKind::READ_CONFIGURATION &&
-              _active.completedFieldMask != 0U) {
-            _workingValue.configuration = _configuration;
-            _finishOperation(OperationOutcome::PARTIAL, EffectState::NONE, validation,
-                    nowMs);
-            return Status::Ok();
-          }
           return validation;
         }
         _applyReadValue(readKind, words[0]);
       }
 
       if (_active.request.kind == OperationKind::READ_CONFIGURATION) {
-        const uint16_t fieldMask = fieldAt(_active.fieldIndex);
-        _active.completedFieldMask |= fieldMask;
-        _configuration.verifiedMask |= fieldMask;
-        if (_active.fieldIndex >= 6U) {
-          _workingValue.configuration = _configuration;
-          _finishOperation(OperationOutcome::SUCCEEDED, EffectState::NONE, Status::Ok(),
-                  nowMs);
-          return Status::Ok();
-        }
+        _active.completedFieldMask |= configurationFieldMask(_fieldFor(readKind));
         ++_active.fieldIndex;
-        _active.phase = OperationPhase::SEND_COMMAND;
-        _active.nextDueMs = nowMs;
-        return Status::Error(Err::IN_PROGRESS, "Reading next setting");
+        if (readKindAt(_active.fieldIndex) != OperationKind::NONE) {
+          _active.phase = OperationPhase::SEND_COMMAND;
+          _active.nextDueMs = nowMs;
+          return Status::Error(Err::IN_PROGRESS, "Reading next setting");
+        }
       }
 
       _finishOperation(OperationOutcome::SUCCEEDED, EffectState::NONE, Status::Ok(), nowMs);
@@ -1173,7 +1084,6 @@ Status SCD41::_stepReadLike(uint32_t& nowMs, uint8_t& callbacksRemaining) {
       status = _writeCommand(cmd::CMD_GET_SENSOR_VARIANT,
                              TransferIntent::NORMAL, nowMs,
                              callbacksRemaining);
-      if (status.inProgress()) return status;
       if (!status.ok()) return status;
       _active.phase = OperationPhase::WAIT_EXECUTION;
       _active.nextDueMs = _nextSafeCommandMs;
@@ -1182,7 +1092,6 @@ Status SCD41::_stepReadLike(uint32_t& nowMs, uint8_t& callbacksRemaining) {
     case OperationPhase::READ_VERIFY_RESPONSE: {
       uint16_t variantWord = 0U;
       status = _readWords(&variantWord, 1, nowMs, callbacksRemaining);
-      if (status.inProgress()) return status;
       if (!status.ok()) return status;
       const SensorVariant variant = _variantFromVariantWord(variantWord);
       const uint64_t serialNumber = _workingValue.identity.serialNumber;
@@ -1248,7 +1157,6 @@ Status SCD41::_stepWriteLike(uint32_t& nowMs, uint8_t& callbacksRemaining) {
         if (_active.fieldIndex == 0U) {
           status = _writeCommand(_readCommandFor(kind), TransferIntent::NORMAL,
                                  nowMs, callbacksRemaining);
-          if (status.inProgress()) return status;
           if (!status.ok()) return status;
           _active.phase = OperationPhase::WAIT_EXECUTION;
           _active.nextDueMs = _nextSafeCommandMs;
@@ -1257,7 +1165,7 @@ Status SCD41::_stepWriteLike(uint32_t& nowMs, uint8_t& callbacksRemaining) {
         if (_active.fieldIndex == 1U) {
           status = _writeCommandWithWord(_writeCommandFor(kind),
                                          _active.desiredRaw, nowMs,
-                                         callbacksRemaining, true);
+                                         callbacksRemaining);
           if (status.inProgress()) return status;
           const uint16_t fieldMask =
               configurationFieldMask(_fieldFor(kind));
@@ -1286,7 +1194,6 @@ Status SCD41::_stepWriteLike(uint32_t& nowMs, uint8_t& callbacksRemaining) {
         }
         status = _writeCommand(_readCommandFor(kind), TransferIntent::NORMAL,
                                nowMs, callbacksRemaining);
-        if (status.inProgress()) return status;
         if (!status.ok()) return status;
         _active.fieldIndex = 3U;
         _active.phase = OperationPhase::WAIT_EXECUTION;
@@ -1305,7 +1212,6 @@ Status SCD41::_stepWriteLike(uint32_t& nowMs, uint8_t& callbacksRemaining) {
       case OperationPhase::READ_RESPONSE: {
         uint16_t word = 0;
         status = _readWords(&word, 1, nowMs, callbacksRemaining);
-        if (status.inProgress()) return status;
         if (!status.ok()) return status;
         if (_active.fieldIndex == 0U) {
           const Status validation = _validateReturnedSetting(kind, word);
@@ -1377,7 +1283,6 @@ Status SCD41::_stepWriteLike(uint32_t& nowMs, uint8_t& callbacksRemaining) {
                                          : TransferIntent::NORMAL;
       status = _writeCommand(_writeCommandFor(kind), intent, nowMs,
                              callbacksRemaining, true);
-      if (status.inProgress()) return status;
       if (!status.ok()) return status;
       if (kind == OperationKind::WAKE_UP) {
         _active.effect = effectFromWakeAttempt(_lastTransferDisposition);
@@ -1422,7 +1327,6 @@ Status SCD41::_stepWriteLike(uint32_t& nowMs, uint8_t& callbacksRemaining) {
       status = _writeCommand(cmd::CMD_GET_SERIAL_NUMBER,
                              TransferIntent::NORMAL, nowMs,
                              callbacksRemaining);
-      if (status.inProgress()) return status;
       if (!status.ok()) return status;
       _active.phase = OperationPhase::WAIT_EXECUTION;
       _active.fieldIndex = 1U;
@@ -1432,7 +1336,6 @@ Status SCD41::_stepWriteLike(uint32_t& nowMs, uint8_t& callbacksRemaining) {
     case OperationPhase::READ_RESPONSE: {
       uint16_t words[3] = {};
       status = _readWords(words, 3, nowMs, callbacksRemaining);
-      if (status.inProgress()) return status;
       if (!status.ok()) return status;
       _workingValue.identity.serialNumber = serialNumberFromWords(words);
       _active.phase = OperationPhase::SEND_VERIFY_COMMAND;
@@ -1444,7 +1347,6 @@ Status SCD41::_stepWriteLike(uint32_t& nowMs, uint8_t& callbacksRemaining) {
       status = _writeCommand(cmd::CMD_GET_SENSOR_VARIANT,
                              TransferIntent::NORMAL, nowMs,
                              callbacksRemaining);
-      if (status.inProgress()) return status;
       if (!status.ok()) return status;
       _active.phase = OperationPhase::WAIT_EXECUTION;
       _active.fieldIndex = 2U;
@@ -1454,7 +1356,6 @@ Status SCD41::_stepWriteLike(uint32_t& nowMs, uint8_t& callbacksRemaining) {
     case OperationPhase::READ_VERIFY_RESPONSE: {
       uint16_t variantWord = 0U;
       status = _readWords(&variantWord, 1, nowMs, callbacksRemaining);
-      if (status.inProgress()) return status;
       if (!status.ok()) return status;
       const SensorVariant variant = _variantFromVariantWord(variantWord);
       const uint64_t serialNumber = _workingValue.identity.serialNumber;
@@ -1520,7 +1421,6 @@ Status SCD41::_stepMeasurement(uint32_t& nowMs,
     case OperationPhase::SEND_COMMAND:
       status = _writeCommand(_writeCommandFor(kind), TransferIntent::NORMAL,
                              nowMs, callbacksRemaining, true);
-      if (status.inProgress()) return status;
       if (!status.ok()) return status;
       _active.effect = EffectState::ACKNOWLEDGED;
       _active.phase = OperationPhase::WAIT_EXECUTION;
@@ -1537,7 +1437,6 @@ Status SCD41::_stepMeasurement(uint32_t& nowMs,
     case OperationPhase::SEND_READY_COMMAND:
       status = _writeCommand(cmd::CMD_GET_DATA_READY_STATUS,
                              TransferIntent::NORMAL, nowMs, callbacksRemaining);
-      if (status.inProgress()) return status;
       if (!status.ok()) return status;
       _active.phase = OperationPhase::READ_READY_RESPONSE;
       _active.nextDueMs = _nextSafeCommandMs;
@@ -1549,11 +1448,10 @@ Status SCD41::_stepMeasurement(uint32_t& nowMs,
       }
       uint16_t readyWord = 0;
       status = _readWords(&readyWord, 1, nowMs, callbacksRemaining);
-      if (status.inProgress()) return status;
       if (!status.ok()) return status;
       _workingValue.dataReady.raw = readyWord;
       _workingValue.dataReady.ready = isDataReady(readyWord);
-      if (!isDataReady(readyWord)) {
+      if (!_workingValue.dataReady.ready) {
         _finishOperation(OperationOutcome::NO_DATA, _active.effect,
                 Status::Error(Err::MEASUREMENT_NOT_READY,
                               "Measurement not ready"), nowMs);
@@ -1566,7 +1464,6 @@ Status SCD41::_stepMeasurement(uint32_t& nowMs,
     case OperationPhase::SEND_READ_COMMAND:
       status = _writeCommand(cmd::CMD_READ_MEASUREMENT, TransferIntent::NORMAL,
                              nowMs, callbacksRemaining);
-      if (status.inProgress()) return status;
       if (!status.ok()) return status;
       _active.phase = OperationPhase::READ_RESPONSE;
       _active.nextDueMs = _nextSafeCommandMs;
@@ -1578,7 +1475,6 @@ Status SCD41::_stepMeasurement(uint32_t& nowMs,
       }
       uint16_t words[3] = {};
       status = _readWords(words, 3, nowMs, callbacksRemaining);
-      if (status.inProgress()) return status;
       if (!status.ok()) return status;
       _storeSample(words, kind != OperationKind::SINGLE_SHOT_RHT_ONLY, nowMs);
       _workingValue.sample = _latestSample;
@@ -1601,7 +1497,6 @@ Status SCD41::_stepMaintenance(uint32_t& nowMs,
   if (kind == OperationKind::PERSIST_SETTINGS &&
       _configuration.persistenceIndeterminate &&
       _active.phase == OperationPhase::SEND_COMMAND) {
-    _workingValue.configuration = _configuration;
     _finishOperation(OperationOutcome::INDETERMINATE, EffectState::UNKNOWN,
             Status::Error(Err::INDETERMINATE,
                           "Persistence requires reinit reconciliation"),
@@ -1611,7 +1506,6 @@ Status SCD41::_stepMaintenance(uint32_t& nowMs,
   if (kind == OperationKind::PERSIST_SETTINGS &&
       _configuration.dirtyMask == 0U &&
       _active.phase == OperationPhase::SEND_COMMAND) {
-    _workingValue.configuration = _configuration;
     _finishOperation(OperationOutcome::SUCCEEDED, EffectState::NOT_ATTEMPTED,
             Status::Ok(), nowMs);
     return Status::Ok();
@@ -1622,12 +1516,11 @@ Status SCD41::_stepMaintenance(uint32_t& nowMs,
       if (kind == OperationKind::FORCED_RECALIBRATION) {
         status = _writeCommandWithWord(cmd::CMD_PERFORM_FORCED_RECALIBRATION,
                                        static_cast<uint16_t>(_active.request.value),
-                                       nowMs, callbacksRemaining, true);
+                                       nowMs, callbacksRemaining);
       } else {
         status = _writeCommand(_writeCommandFor(kind), TransferIntent::NORMAL,
                                nowMs, callbacksRemaining, true);
       }
-      if (status.inProgress()) return status;
       if (!status.ok()) return status;
       _active.effect = EffectState::ACKNOWLEDGED;
       if (kind == OperationKind::REINIT || kind == OperationKind::FACTORY_RESET) {
@@ -1658,7 +1551,6 @@ Status SCD41::_stepMaintenance(uint32_t& nowMs,
       if (kind == OperationKind::PERSIST_SETTINGS) {
         _configuration.dirtyMask = 0U;
         _configuration.persistenceIndeterminate = false;
-        _workingValue.configuration = _configuration;
       }
       _finishOperation(OperationOutcome::SUCCEEDED, EffectState::ACKNOWLEDGED,
               Status::Ok(), nowMs);
@@ -1667,7 +1559,6 @@ Status SCD41::_stepMaintenance(uint32_t& nowMs,
     case OperationPhase::READ_DEFERRED_RESULT: {
       uint16_t word = 0;
       status = _readWords(&word, 1, nowMs, callbacksRemaining);
-      if (status.inProgress()) return status;
       if (!status.ok()) return status;
       _workingValue.value = word;
       _workingValue.rawWords[0] = word;
@@ -1698,7 +1589,6 @@ Status SCD41::_stepMaintenance(uint32_t& nowMs,
           _active.fieldIndex == 0U ? cmd::CMD_GET_SERIAL_NUMBER
                                    : cmd::CMD_GET_SENSOR_VARIANT,
           TransferIntent::NORMAL, nowMs, callbacksRemaining);
-      if (status.inProgress()) return status;
       if (!status.ok()) return status;
       _active.phase = OperationPhase::READ_VERIFY_RESPONSE;
       _active.nextDueMs = _nextSafeCommandMs;
@@ -1711,7 +1601,6 @@ Status SCD41::_stepMaintenance(uint32_t& nowMs,
       uint16_t words[3] = {};
       const uint8_t count = _active.fieldIndex == 0U ? 3U : 1U;
       status = _readWords(words, count, nowMs, callbacksRemaining);
-      if (status.inProgress()) return status;
       if (!status.ok()) return status;
       if (_active.fieldIndex == 0U) {
         _workingValue.identity.serialNumber = serialNumberFromWords(words);
@@ -1769,7 +1658,6 @@ Status SCD41::_stepMaintenance(uint32_t& nowMs,
       _configuration.sensorEpoch = _sensorEpoch;
       _configuration.persistenceIndeterminate = false;
       _workingValue.identity = _identity;
-      _workingValue.configuration = _configuration;
       _attached = true;
       _reconciliationRequired = false;
       _setMode(OperatingMode::IDLE, ModeEvidence::VERIFIED);
@@ -1789,29 +1677,22 @@ Status SCD41::_stepDiagnostic(uint32_t& nowMs,
   Status status;
   switch (_active.phase) {
     case OperationPhase::SEND_COMMAND:
-      if (kind == OperationKind::DIAGNOSTIC_READ_WORDS) {
-        status = _writeCommand(_active.request.command, TransferIntent::NORMAL,
-                               nowMs, callbacksRemaining, true);
-        if (status.inProgress()) return status;
-        if (!status.ok()) return status;
-        _active.effect = EffectState::ACKNOWLEDGED;
-        _markReconciliationRequired();
-        _active.phase = OperationPhase::WAIT_EXECUTION;
-        _active.nextDueMs = _nextSafeCommandMs;
-        return Status::Error(Err::IN_PROGRESS, "Waiting for diagnostic read");
-      }
       if (kind == OperationKind::DIAGNOSTIC_WRITE_WORD) {
         status = _writeCommandWithWord(_active.request.command,
                                        static_cast<uint16_t>(_active.request.value),
-                                       nowMs, callbacksRemaining, true);
+                                       nowMs, callbacksRemaining);
       } else {
         status = _writeCommand(_active.request.command, TransferIntent::NORMAL,
                                nowMs, callbacksRemaining, true);
       }
-      if (status.inProgress()) return status;
       if (!status.ok()) return status;
       _active.effect = EffectState::ACKNOWLEDGED;
       _markReconciliationRequired();
+      if (kind == OperationKind::DIAGNOSTIC_READ_WORDS) {
+        _active.phase = OperationPhase::WAIT_EXECUTION;
+        _active.nextDueMs = _nextSafeCommandMs;
+        return Status::Error(Err::IN_PROGRESS, "Waiting for diagnostic read");
+      }
       _finishOperation(OperationOutcome::SUCCEEDED, EffectState::ACKNOWLEDGED,
               Status::Ok(), nowMs);
       return Status::Ok();
@@ -1827,7 +1708,6 @@ Status SCD41::_stepDiagnostic(uint32_t& nowMs,
       uint16_t words[3] = {};
       status = _readWords(words, _active.request.wordCount, nowMs,
                           callbacksRemaining);
-      if (status.inProgress()) return status;
       if (!status.ok()) return status;
       std::memcpy(_workingValue.rawWords, words,
                   _active.request.wordCount * sizeof(uint16_t));
@@ -1845,10 +1725,6 @@ Status SCD41::_stepDiagnostic(uint32_t& nowMs,
 Status SCD41::_writeCommand(uint16_t command, TransferIntent intent,
                             uint32_t& nowMs, uint8_t& callbacksRemaining,
                             bool effectful) {
-  const Status spacing = _checkCommandSpacing(nowMs);
-  if (!spacing.ok()) {
-    return spacing;
-  }
   const uint8_t data[2] = {static_cast<uint8_t>(command >> 8),
                            static_cast<uint8_t>(command & 0xFFU)};
   return _attemptTransfer(data, sizeof(data), nullptr, 0, intent, nowMs,
@@ -1857,30 +1733,20 @@ Status SCD41::_writeCommand(uint16_t command, TransferIntent intent,
 
 Status SCD41::_writeCommandWithWord(uint16_t command, uint16_t word,
                                     uint32_t& nowMs,
-                                    uint8_t& callbacksRemaining,
-                                    bool effectful) {
-  const Status spacing = _checkCommandSpacing(nowMs);
-  if (!spacing.ok()) {
-    return spacing;
-  }
+                                    uint8_t& callbacksRemaining) {
   uint8_t data[5] = {static_cast<uint8_t>(command >> 8),
                      static_cast<uint8_t>(command & 0xFFU),
                      static_cast<uint8_t>(word >> 8),
                      static_cast<uint8_t>(word & 0xFFU), 0U};
   data[4] = _crc8(&data[2], 2);
   return _attemptTransfer(data, sizeof(data), nullptr, 0,
-                          TransferIntent::NORMAL, nowMs, callbacksRemaining,
-                          effectful);
+                          TransferIntent::NORMAL, nowMs, callbacksRemaining, true);
 }
 
 Status SCD41::_readWords(uint16_t* words, uint8_t count, uint32_t& nowMs,
                          uint8_t& callbacksRemaining) {
   if (words == nullptr || count == 0U || count > 3U) {
     return Status::Error(Err::INVALID_PARAM, "Invalid word read");
-  }
-  const Status spacing = _checkCommandSpacing(nowMs);
-  if (!spacing.ok()) {
-    return spacing;
   }
 
   uint8_t bytes[cmd::MEASUREMENT_RESPONSE_LEN] = {};
@@ -1912,6 +1778,10 @@ Status SCD41::_attemptTransfer(const uint8_t* writeData, size_t writeLength,
                                TransferIntent intent, uint32_t& nowMs,
                                uint8_t& callbacksRemaining,
                                bool effectful) {
+  const Status spacing = _checkCommandSpacing(nowMs);
+  if (!spacing.ok()) {
+    return spacing;
+  }
   if (callbacksRemaining == 0U) {
     return Status::Error(Err::IN_PROGRESS, "Poll callback budget exhausted");
   }
@@ -2022,16 +1892,11 @@ Status SCD41::_attemptTransfer(const uint8_t* writeData, size_t writeLength,
                          "Transport completion clock moved backwards");
   }
 
-  if (expectedNack) {
-    if (_timeReached(nowMs, _active.deadlineMs)) {
-      return Status::Error(Err::TIMEOUT, "Transfer crossed operation deadline");
+  if (!expectedNack) {
+    const Status status = transferStatus(normalized);
+    if (!status.ok()) {
+      return status;
     }
-    return Status::Ok();
-  }
-
-  Status status = transferStatus(normalized);
-  if (!status.ok()) {
-    return status;
   }
   if (_timeReached(nowMs, _active.deadlineMs)) {
     return Status::Error(Err::TIMEOUT, "Transfer crossed operation deadline");
@@ -2132,7 +1997,6 @@ void SCD41::_finishOperationFailure(const Status& status,
   }
   if (_active.request.kind == OperationKind::READ_CONFIGURATION &&
       _active.completedFieldMask != 0U) {
-    _workingValue.configuration = _configuration;
     outcome = OperationOutcome::PARTIAL;
   }
   _finishOperation(outcome, effect, status, completedMs);
@@ -2175,15 +2039,11 @@ void SCD41::_applyReadValue(OperationKind kind, uint16_t value) {
   }
   _configuration.verifiedMask |= configurationFieldMask(field);
   _configuration.sensorEpoch = _sensorEpoch;
-  _workingValue.configuration = _configuration;
 }
 
 void SCD41::_storeSample(const uint16_t words[3], bool co2Valid,
                          uint32_t nowMs) {
   incrementSaturating(_sampleSequence);
-  if (_sampleSequence == 0U) {
-    _sampleSequence = 1U;
-  }
   _latestSample.co2Ppm = words[0];
   _latestSample.temperatureMilliC = convertTemperatureMilliC(words[1]);
   _latestSample.humidityMilliPercent = convertHumidityMilliPercent(words[2]);
@@ -2218,9 +2078,6 @@ void SCD41::_markReconciliationRequired() {
 
 void SCD41::_advanceSensorEpoch() {
   incrementSaturating(_sensorEpoch);
-  if (_sensorEpoch == 0U) {
-    _sensorEpoch = 1U;
-  }
   _sampleSequence = 0U;
   _pressureCompensation = ConfigurationField::NONE;
   _latestSampleValid = false;
@@ -2236,8 +2093,7 @@ void SCD41::_recordTransfer(const TransferResult& result, bool expectedNack) {
     _health.lastTransferOkMs = result.completedMs;
     incrementSaturating(_health.totalTransferSuccess);
     _health.consecutiveTransferFailures = 0;
-    _driverState = _bound ? DriverState::READY : DriverState::UNINIT;
-    _health.state = _driverState;
+    _health.state = DriverState::READY;
     return;
   }
   if (result.disposition == TransferDisposition::NOT_STARTED) {
@@ -2249,11 +2105,10 @@ void SCD41::_recordTransfer(const TransferResult& result, bool expectedNack) {
   incrementSaturating(_health.consecutiveTransferFailures);
   if (_config.offlineThreshold != 0U &&
       _health.consecutiveTransferFailures >= _config.offlineThreshold) {
-    _driverState = DriverState::OFFLINE;
+    _health.state = DriverState::OFFLINE;
   } else {
-    _driverState = DriverState::DEGRADED;
+    _health.state = DriverState::DEGRADED;
   }
-  _health.state = _driverState;
 }
 
 void SCD41::_recordProtocolFailure(const Status& status, uint32_t nowMs) {
@@ -2272,25 +2127,21 @@ void SCD41::_recordOperationOutcome(const OperationResult& result) {
     case OperationOutcome::SUCCEEDED:
     case OperationOutcome::NO_DATA:
       incrementSaturating(_health.totalOperationSuccess);
-      break;
+      return;
     case OperationOutcome::CANCELLED:
       incrementSaturating(_health.totalOperationCancelled);
-      _health.lastOperationErrorMs = result.completedMs;
-      _health.lastOperationError = result.status;
-      _health.lastOperationErrorId = result.id;
-      _health.lastOperationErrorKind = result.kind;
       break;
     case OperationOutcome::FAILED:
     case OperationOutcome::TIMED_OUT:
     case OperationOutcome::PARTIAL:
     case OperationOutcome::INDETERMINATE:
       incrementSaturating(_health.totalOperationFailures);
-      _health.lastOperationErrorMs = result.completedMs;
-      _health.lastOperationError = result.status;
-      _health.lastOperationErrorId = result.id;
-      _health.lastOperationErrorKind = result.kind;
       break;
   }
+  _health.lastOperationErrorMs = result.completedMs;
+  _health.lastOperationError = result.status;
+  _health.lastOperationErrorId = result.id;
+  _health.lastOperationErrorKind = result.kind;
 }
 
 void SCD41::_recordOwnerTime(uint32_t nowMs) {
@@ -2363,9 +2214,7 @@ bool SCD41::_isEffectful(OperationKind kind) {
          kind == OperationKind::SINGLE_SHOT ||
          kind == OperationKind::SINGLE_SHOT_RHT_ONLY ||
          kind == OperationKind::POWER_DOWN || kind == OperationKind::WAKE_UP ||
-         kind == OperationKind::DIAGNOSTIC_READ_WORDS ||
-         kind == OperationKind::DIAGNOSTIC_WRITE_COMMAND ||
-         kind == OperationKind::DIAGNOSTIC_WRITE_WORD;
+         _isDiagnostic(kind);
 }
 
 bool SCD41::_periodicAllowed(OperationKind kind) {

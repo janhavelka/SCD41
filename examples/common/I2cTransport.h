@@ -76,10 +76,7 @@ inline SCD41::TransferResult wireTransfer(
         // the NACK happened in the address phase, so a write that already put
         // command bytes on the bus must stay INDETERMINATE.
         return result(SCD41::TransferCode::NACK,
-                      request.writeLength > 0U
-                          ? SCD41::TransferDisposition::INDETERMINATE
-                          : SCD41::TransferDisposition::NO_EFFECT,
-                      wireStatus, 0U);
+                      SCD41::TransferDisposition::INDETERMINATE, wireStatus, 0U);
       case 4:
         return result(SCD41::TransferCode::BUS_ERROR,
                       SCD41::TransferDisposition::INDETERMINATE, wireStatus, 0U);

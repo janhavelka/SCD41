@@ -46,23 +46,6 @@ inline bool parseInt32(const String& token, int32_t& outValue) {
   return true;
 }
 
-inline bool parseU16(const String& token, uint16_t& outValue) {
-  if (token.length() == 0U || token[0] == '-') {
-    return false;
-  }
-
-  errno = 0;
-  char* end = nullptr;
-  const unsigned long value = std::strtoul(token.c_str(), &end, 0);
-  if (errno == ERANGE || end == token.c_str() || *end != '\0' ||
-      value > 0xFFFFUL) {
-    return false;
-  }
-
-  outValue = static_cast<uint16_t>(value);
-  return true;
-}
-
 inline bool parseU32(const String& token, uint32_t& outValue) {
   if (token.length() == 0U || token[0] == '-') {
     return false;
@@ -78,6 +61,15 @@ inline bool parseU32(const String& token, uint32_t& outValue) {
   }
 
   outValue = static_cast<uint32_t>(value);
+  return true;
+}
+
+inline bool parseU16(const String& token, uint16_t& outValue) {
+  uint32_t value = 0;
+  if (!parseU32(token, value) || value > 0xFFFFU) {
+    return false;
+  }
+  outValue = static_cast<uint16_t>(value);
   return true;
 }
 

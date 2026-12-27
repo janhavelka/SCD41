@@ -12,21 +12,21 @@ namespace SCD41 {
 /// `TransferCode`; the driver maps that result to the appropriate `Err`.
 enum class Err : uint8_t {
   OK = 0,                              ///< The request completed successfully.
-  NOT_INITIALIZED,                     ///< `begin()` has not bound the instance.
+  NOT_INITIALIZED,                     ///< Required binding or attachment is missing.
   INVALID_CONFIG,                      ///< A `Config` field violates its contract.
   I2C_ERROR,                           ///< Adapter reported FAILED, an unknown
                                        ///< code, or a bad completion clock.
   TIMEOUT,                             ///< The operation deadline expired.
   INVALID_PARAM,                       ///< A request value or ID is invalid.
-  DEVICE_NOT_FOUND,                    ///< Attach could not verify a supported device.
+  DEVICE_NOT_FOUND,                    ///< Reserved. Attach reports the transfer, CRC or variant error.
   CRC_MISMATCH,                        ///< A returned word failed the Sensirion CRC-8 check.
   CRC_ERROR = CRC_MISMATCH,            ///< Cross-library compatibility alias.
   MEASUREMENT_NOT_READY,               ///< The requested sample is not available yet.
   CONVERSION_NOT_READY = MEASUREMENT_NOT_READY, ///< Compatibility alias.
   BUSY,                                ///< Admission is blocked by active/result/safety state.
   IN_PROGRESS,                         ///< Work was admitted or remains active.
-  COMMAND_FAILED,                      ///< The sensor reported command-level failure.
-  UNSUPPORTED,                         ///< The operation is unsupported for this variant.
+  COMMAND_FAILED,                      ///< Invalid sensor response, failed command or readback mismatch.
+  UNSUPPORTED,                         ///< Unsupported operation, variant or diagnostic use of a managed command.
   I2C_NACK_ADDR,                       ///< Reserved; never returned (see `I2C_NACK`).
   I2C_NACK_DATA,                       ///< Reserved; never returned (see `I2C_NACK`).
   I2C_NACK_READ,                       ///< Reserved; never returned (see `I2C_NACK`).

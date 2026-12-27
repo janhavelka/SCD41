@@ -12,13 +12,11 @@
 
 namespace i2c {
 
-inline int scan(uint8_t preferredAddress = 0x62,
-                uint16_t timeoutMs = 50) {
+inline void scan(uint8_t preferredAddress = 0x62, uint16_t timeoutMs = 50) {
   LOGI("Scanning I2C bus...");
 
-  // The driver leaves Wire's timeout at whatever its last transfer requested,
-  // which can be as low as 1 ms. State the scanner's own bound so a probe
-  // cannot time out and report a present sensor as absent.
+  // The Wire adapter can leave a timeout as short as 1 ms. Use the scanner's
+  // own bound for probes, then restore the adapter's setting.
   const uint16_t previousTimeout = Wire.getTimeOut();
   Wire.setTimeOut(timeoutMs);
 
@@ -40,8 +38,6 @@ inline int scan(uint8_t preferredAddress = 0x62,
   } else {
     LOGI("Found %d device(s)", count);
   }
-
-  return count;
 }
 
 }  // namespace i2c

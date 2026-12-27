@@ -658,14 +658,12 @@ def validate_evidence(step: Step, output: str, state: dict) -> dict[str, object]
 
 def read_until_match(
     ser,
-    pattern: re.Pattern[str],
-    timeout_s: float,
+    step: Step,
     idle_timeout_s: float,
     transcript: list[str],
-    step: Optional[Step] = None,
 ) -> tuple[bool, str]:
     started = time.monotonic()
-    deadline = started + timeout_s
+    deadline = started + step.timeout_s
     idle_deadline = started + idle_timeout_s
     read_timeout = getattr(ser, "timeout", 0.1)
     buffer = ""
@@ -690,10 +688,8 @@ def read_until_match(
                 return False, buffer
             if chunk:
                 idle_deadline = received_at + idle_timeout_s
-                # The CLI colourizes the very tokens the expectations match.
-                complete = response_complete(step, buffer) if step is not None else buffer.endswith("\n")
-                if complete:
-                    return pattern.search(strip_ansi(buffer)) is not None, buffer
+                if response_complete(step, buffer):
+                    return step_output_matches(step, buffer), buffer
             else:
                 time.sleep(min(0.02, deadline - received_at, idle_deadline - received_at))
     finally:
@@ -730,14 +726,7 @@ def run_step(ser, step: Step, idle_timeout_s: float, transcript: list[str], stat
     require(ser.write(payload) == len(payload), "serial command write was incomplete")
 
     started = time.monotonic()
-    matched, output = read_until_match(
-        ser,
-        re.compile(step.expect, re.IGNORECASE | re.DOTALL),
-        step.timeout_s,
-        idle_timeout_s,
-        transcript,
-        step,
-    )
+    matched, output = read_until_match(ser, step, idle_timeout_s, transcript)
     elapsed_s = time.monotonic() - started
     passed = step_passed(matched, output)
     validation_errors = [] if matched else ["response incomplete or expected command outcome absent"]

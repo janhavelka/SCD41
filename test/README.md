@@ -16,7 +16,7 @@ repository wrapper and the existing VS Code-managed PlatformIO installation:
 python tools/test_audit_guards.py
 python tools/test_scd41_hil_runner.py
 python tools/scd41_hil_runner.py --parser-self-test
-python tools/scd41_hil_runner.py --dry-run --output-dir hil-results
+python tools/scd41_hil_runner.py --dry-run --port COM8 --output-dir hil-results
 ```
 
 These tests do not need `pyserial` or hardware. `test_audit_guards.py` covers
@@ -59,7 +59,7 @@ Coverage includes:
 - zero-I2C typed stop rejection while idle without weakening attach recovery
 - deterministic fixed-memory stress, mixed-stress, and selfcheck sequencing
   counts, the vendor serial example, and strict SCD40/SCD43/unknown rejection
-- CRC-atomic sample/config publication, cache epochs, dirty/verified settings,
+- CRC-atomic samples, per-field configuration checks, cache epochs, dirty/verified settings,
   EEPROM uncertainty, and passive health channels
 - contradictory transport results, completion-clock failures, and command
   spacing after failed attempts

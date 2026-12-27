@@ -54,8 +54,7 @@ core driver cannot determine by itself.
   The examples select Arduino 3.1.3's legacy Wire backend and native ESP-IDF
   6.0.1 for their distinct NACK mappings. Arduino 3.3.11 / ESP-IDF 5.5.5 loses
   that evidence; source or build compatibility alone does not prove a usable
-  transport. See the backend contract in `docs/porting/esp-idf.md`.
-
+  transport. See the [backend contract](docs/porting/esp-idf.md#backend-compatibility).
 - Sample admission, poll, cancellation and callback completion from the same
   monotonic clock. Use whole milliseconds rounded down, wrapping at 32 bits
   (for example, `uint32_t(us / 1000)`). Sample `completedMs` after the attempt
@@ -73,10 +72,11 @@ core driver cannot determine by itself.
   replacing the last accepted owner timestamp.
 - An individual operation deadline is less than half the 32-bit clock range
   from its start, so wrap-safe signed time comparisons remain unambiguous.
-- The transfer adapter enforces `TransferRequest::timeoutMs` and returns after
-  exactly one attempt. It does not perform hidden retries.
-- The callback's user context and buffers remain valid for the synchronous
-  duration of the callback. The driver does not retain transfer-buffer pointers.
+- The transfer adapter enforces `TransferRequest::timeoutMs` and makes at most
+  one physical attempt per callback. Validation can reject a request before
+  bus access. The adapter does not perform hidden retries.
+- The application keeps the non-owning transfer context valid while the driver
+  is bound. The adapter uses request buffers only during the synchronous call.
 - Calls for one instance are serialized by the application. The API is not
   thread-safe or ISR-safe, and transport callbacks do not recursively enter the
   same instance.
@@ -108,8 +108,8 @@ core driver cannot determine by itself.
 - Temperature offset, altitude, pressure source, ASC policy, calibration
   cadence, reference concentration, persistence frequency, and sample-quality
   thresholds are product decisions.
-- Forced recalibration and factory reset require operator/application authority;
-  constructing a confirmed maintenance request is treated as that authority.
+- Forced recalibration, persistence, and factory reset require explicit
+  authority. The driver treats a confirmed maintenance request as authorization.
 - Physical rail interruption can invalidate any in-flight hardware effect.
-  The application cancels host work, restores the bus/rail, and starts a new
-  attach/reconciliation operation.
+  The application cancels active work, consumes the retained result, restores
+  the bus and rail, and observes the command gate before a fresh `ATTACH`.

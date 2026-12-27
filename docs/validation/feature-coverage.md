@@ -40,7 +40,7 @@ individually, and every payload word written by the driver carries CRC-8.
 | Set ambient pressure | `0xE000` write form | `setAmbientPressurePa`, 70000..120000 Pa | `pressure <Pa>` | same | wire-shape/range/periodic-access tests |
 | Get ambient pressure | `0xE000` read form | `READ_AMBIENT_PRESSURE`; validates encoded 700..1200 hPa | `pressure` | same | lower/upper invalid-response regressions |
 | Forced recalibration | `0x362F` | confirmed `forcedRecalibration`, deferred result and `0xFFFF` failure handling | `frc confirm <ppm>` | same | maintenance/result/fault tests; preparation documented |
-| Set ASC enabled | `0x2416` | `setAscEnabled` | `asc_enabled <0|1>` | same | request/write/readback tests |
+| Set ASC enabled | `0x2416` | `setAscEnabled` | `asc_enabled 0` or `asc_enabled 1` | same | request/write/readback tests |
 | Get ASC enabled | `0x2313` | `READ_ASC_ENABLED`; accepts only 0 or 1 | `asc_enabled` | same | invalid-response/cache regression |
 | Set ASC target | `0x243A` | `setAscTargetPpm`; complete uint16 command-word domain | `asc_target <ppm>` | same | zero/full-scale admission and write tests |
 | Get ASC target | `0x233F` | `READ_ASC_TARGET`; complete uint16 response domain | `asc_target` | same | configuration/read tests |
@@ -48,7 +48,7 @@ individually, and every payload word written by the driver carries CRC-8.
 | Read data-ready status | `0xE4B8` | `READ_DATA_READY`, `(word & 0x07FF) != 0` | `dataready` | same | mask, no-data, and stress-workflow tests |
 | Persist user settings | `0x3615` | confirmed `persistSettings`; dirty/verified/persistence-indeterminate policy | `persist confirm` | same | no-op, dirty, ambiguity, and EEPROM-policy tests |
 | Read serial number | `0x3682` | `READ_IDENTITY`; also used by attach/wake/reset verification | `identity`, `probe`, `attach` | same | three-word CRC/atomic identity tests |
-| Run sensor self-test | `0x3639` | `SELF_TEST`, 10 s zero-I2C wait, zero-word pass | `selftest`; aggregate `selfcheck` includes it | same | typed result, timeout, cancellation, workflow tests |
+| Run sensor self-test | `0x3639` | `SELF_TEST`, 10 s execution plus one guard tick, `0x0000` passes | `selftest`; aggregate `selfcheck` includes it | same | typed result, timeout, cancellation, workflow tests |
 | Factory reset | `0x3632` | confirmed `factoryReset`, settle and identity reconciliation | `factory_reset confirm` | same | ambiguity/cache/identity tests |
 | Reinitialize from EEPROM | `0x3646` | `REINIT`, settle and identity reconciliation | `reinit` | same | reset-stage/cache tests |
 | Read sensor variant | `0x202F` | `READ_SENSOR_VARIANT`; strict SCD41 family validation | `variant`, `probe` | same | SCD40/SCD41/SCD43/unknown/CRC tests |
@@ -71,7 +71,7 @@ individually, and every payload word written by the driver carries CRC-8.
 | Bounded stress | `stress [N]` schedules `N` CRC-protected readiness reads, one typed operation at a time. `N` is bounded to 1..1000. |
 | Mixed stress | `stress_mix [N]` schedules read-only, mode-safe operation cycles. Idle cycles cover identity, configuration, variant, and readiness; periodic cycles cover readiness, sample fetch, and ambient pressure. A legitimate no-data sample is a warning, not a transport failure. |
 | Aggregate self-check | `selfcheck` requires attached idle mode and sequences identity, variant, full configuration, and the 10 s sensor self-test with pass/warn/fail summary. The direct `selftest` command remains available. |
-| Raw diagnostics | `command read_words`, `write`, and `write_word` require an explicit `confirm`. Managed command words are rejected, response words remain CRC-checked, and every dispatched raw command requires a later attach/recover. |
+| Raw diagnostics | `command read_words`, `command write` and `command write_word` require `confirm`. The driver rejects zero and managed commands and checks each response word's CRC. Reattach after an acknowledged or ambiguous command. |
 | CLI parity | `tools/check_cli_contract.py` proves Arduino handlers exist in `processCommand`; `tools/check_idf_example_contract.py` checks help, parser, handler semantics, workflow dispatch, confirmations, required owner-safe tokens, and native-IDF purity. |
 | Framework adapters | `tools/test_audit_guards.py` executes the actual Arduino and ESP-IDF adapters with host framework stubs. It checks success/NACK/timeout/fault distinction, byte/effect evidence, bounded request validation, one attempt, and completion timestamps; physical controllers are not exercised. |
 | External owner | Core lifecycle and operations are non-owning and fixed-memory. `start` is zero-I2C, `poll` consumes an explicit callback budget, results are exactly once, callbacks may not re-enter, and callers serialize the instance. |
@@ -90,7 +90,7 @@ The table below maps common integration needs onto the public API.
 | owner-only start/poll/take/cancel | direct mapping to `start`, `poll(nowMs, 1)`, `takeResult`, and `cancel` |
 | one physical attempt per owner slot | one transport callback per poll budget unit; no hidden retry |
 | bounded published device status | copy `runtimeSnapshot`, `healthSnapshot`, configuration/identity/sample evidence after owner-context work |
-| bus invalidation/recovery | owner cancels/ends, performs controller/rail recovery, then submits a fresh `ATTACH`; the library never resets the bus |
+| bus invalidation/recovery | owner cancels active work, consumes the result, restores the bus or rail, rebinds if unbound, and observes the command gate before a fresh `ATTACH` |
 
 Framework transport adapters and scheduling policy belong in the consuming
 application. The examples demonstrate Arduino and native ESP-IDF adapters;
@@ -98,9 +98,9 @@ neither framework is a dependency of the public headers or core implementation.
 
 ## Response-domain policy
 
-CRC proves transport integrity, not semantic validity. Before publishing or
-marking a setting verified, the driver also checks every response domain that
-datasheet v1.7 defines explicitly:
+A valid CRC alone cannot establish that a setting is in range. Before
+publishing or marking a setting verified, the driver also checks the response
+domains defined in datasheet v1.7.
 
 - altitude: 0..3000 m
 - ambient-pressure word: 700..1200 (70000..120000 Pa)
