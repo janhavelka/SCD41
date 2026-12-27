@@ -113,7 +113,10 @@ uint32_t idfNowMs() {
 }
 ```
 
-This must be the same clock domain passed to operation start and poll.
+Use this clock for operation start, polling and cancellation as well.
+Integer division discards any fractional millisecond. Pass the sampled
+value directly. The driver includes the extra tick needed for each positive
+wait in `limits(kind).maxWaitMs`.
 
 ## Error mapping
 

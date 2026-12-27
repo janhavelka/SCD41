@@ -56,8 +56,16 @@ core driver cannot determine by itself.
   that evidence; source or build compatibility alone does not prove a usable
   transport. See the backend contract in `docs/porting/esp-idf.md`.
 
-- `TransferResult::completedMs`, operation `nowMs`, and poll `nowMs` use the same
-  wrapping 32-bit monotonic millisecond clock.
+- Sample admission, poll, cancellation and callback completion from the same
+  monotonic clock. Use whole milliseconds rounded down, wrapping at 32 bits
+  (for example, `uint32_t(us / 1000)`). Sample `completedMs` after the attempt
+  even on failure. The driver adds one tick to each positive minimum wait
+  because the timestamp omits less than 1 ms. This assumes accurate samples
+  with 1 ms resolution. A stale completion value or a coarser clock can
+  underestimate elapsed-time requirements by more than the guard covers.
+- The application determines when the supply reaches the power-up threshold.
+  Sample the initial attach time at or after that point. Each attach waits
+  from its own admission, including recovery with the sensor already powered.
 - Consecutive accepted owner time observations must be less than 2^31 ms apart
   (about 24.8 days). Continue polling while idle or retaining a result to age
   the owner timestamp and expire sensor safety gates. A callback can finish

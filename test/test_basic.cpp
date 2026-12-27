@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <type_traits>
 
 #include "SCD41/SCD41.h"
@@ -108,7 +109,7 @@ struct FaultRule {
   int32_t detail = 0;
   bool applyHardwareEffect = false;
   bool fillReadBuffer = false;
-  uint32_t completedMs = 0;
+  std::optional<uint32_t> completedMs; // Zero is a valid override at wrap.
   size_t bytesTransferred = std::numeric_limits<size_t>::max();
 };
 
@@ -155,7 +156,7 @@ size_t operationCalls(const ModelTransport& bus) {
 
 void faultRelativeCall(ModelTransport& bus, size_t relativeCall, TransferCode code,
                        TransferDisposition disposition, bool applyHardwareEffect = false,
-                       bool fillReadBuffer = false, uint32_t completedMs = 0) {
+                       bool fillReadBuffer = false, std::optional<uint32_t> completedMs = {}) {
   bus.fault.enabled = true;
   bus.fault.relativeCall = relativeCall;
   bus.fault.code = code;
@@ -374,8 +375,7 @@ TransferResult modelTransfer(const TransferRequest& request, void* user) {
             : (bus.fault.code == TransferCode::OK
                    ? request.writeLength + request.readLength : 0U);
     return TransferResult{bus.fault.code, bus.fault.disposition, bus.fault.detail, transferred,
-                          bus.fault.completedMs != 0 ? bus.fault.completedMs
-                                                    : bus.callbackCompletedMs};
+                          bus.fault.completedMs.value_or(bus.callbackCompletedMs)};
   }
 
   if (request.writeLength != 0) {
@@ -447,7 +447,7 @@ PollResult driveUntilTerminal(Device& device, ModelTransport& bus, uint32_t& now
     }
     TEST_ASSERT_EQUAL(static_cast<uint8_t>(OperationState::ACTIVE),
                       static_cast<uint8_t>(poll.state));
-    if (poll.nextDueMs != 0 && !timeReached(nowMs, poll.nextDueMs)) {
+    if (!timeReached(nowMs, poll.nextDueMs)) {
       nowMs = poll.nextDueMs;
     } else {
       ++nowMs;
@@ -468,7 +468,7 @@ PollResult driveUntilCallbacks(Device& device, ModelTransport& bus, uint32_t& no
       return poll;
     }
     TEST_ASSERT_TRUE(operationCalls(bus) < count);
-    nowMs = poll.nextDueMs != 0U && !timeReached(nowMs, poll.nextDueMs)
+    nowMs = !timeReached(nowMs, poll.nextDueMs)
                 ? poll.nextDueMs
                 : nowMs + 1U;
   }
@@ -625,27 +625,13 @@ void test_status_and_public_type_contracts() {
   TEST_ASSERT_EQUAL(static_cast<uint8_t>(OperationClass::STEADY_STATE),
                     static_cast<uint8_t>(Device::limits(OperationKind::FETCH_SAMPLE).operationClass));
   TEST_ASSERT_EQUAL_UINT8(0U, Device::limits(OperationKind::FETCH_SAMPLE).maxRetries);
-  TEST_ASSERT_TRUE(Device::limits(OperationKind::SELF_TEST).maxWaitMs >=
-                   cmd::EXECUTION_TIME_SELF_TEST_MS);
   TEST_ASSERT_TRUE(Device::limits(OperationKind::PERSIST_SETTINGS).writesNonvolatile);
   TEST_ASSERT_TRUE(Device::limits(OperationKind::FORCED_RECALIBRATION).writesNonvolatile);
   TEST_ASSERT_TRUE(Device::limits(OperationKind::FACTORY_RESET).destructive);
-  TEST_ASSERT_EQUAL_UINT32(1533U, Device::limits(OperationKind::ATTACH).maxWaitMs);
+  TEST_ASSERT_EQUAL_UINT32(0U, Device::limits(OperationKind::NONE).maxWaitMs);
+  TEST_ASSERT_EQUAL_UINT8(0U, Device::limits(OperationKind::NONE).maxCallbacks);
+  TEST_ASSERT_EQUAL_UINT32(1539U, Device::limits(OperationKind::ATTACH).maxWaitMs);
   TEST_ASSERT_EQUAL_UINT8(6U, Device::limits(OperationKind::ATTACH).maxCallbacks);
-  TEST_ASSERT_EQUAL_UINT32(3U, Device::limits(OperationKind::READ_IDENTITY).maxWaitMs);
-  TEST_ASSERT_EQUAL_UINT8(4U, Device::limits(OperationKind::READ_IDENTITY).maxCallbacks);
-  TEST_ASSERT_EQUAL_UINT32(1U,
-                           Device::limits(OperationKind::READ_SENSOR_VARIANT).maxWaitMs);
-  TEST_ASSERT_EQUAL_UINT8(
-      2U, Device::limits(OperationKind::READ_SENSOR_VARIANT).maxCallbacks);
-  TEST_ASSERT_EQUAL_UINT32(3U, Device::limits(OperationKind::FETCH_SAMPLE).maxWaitMs);
-  TEST_ASSERT_EQUAL_UINT32(5003U, Device::limits(OperationKind::SINGLE_SHOT).maxWaitMs);
-  TEST_ASSERT_EQUAL_UINT32(53U,
-                           Device::limits(OperationKind::SINGLE_SHOT_RHT_ONLY).maxWaitMs);
-  TEST_ASSERT_EQUAL_UINT32(4U,
-                           Device::limits(OperationKind::SET_AMBIENT_PRESSURE).maxWaitMs);
-  TEST_ASSERT_EQUAL_UINT32(13U,
-                           Device::limits(OperationKind::READ_CONFIGURATION).maxWaitMs);
 }
 
 void test_public_enum_name_helpers_are_exhaustive() {
@@ -1041,6 +1027,125 @@ void test_attach_budget_waiting_and_expected_wake_nack() {
   TEST_ASSERT_EQUAL_UINT32(2U, idleDevice.healthSnapshot().expectedNacks);
 }
 
+// Keep sub-millisecond time in the fixture. The driver sees only the same
+// floored, wrapping timestamps as the example adapters.
+struct AttachClock {
+  ModelTransport bus;
+  uint64_t nowUs;
+  uint32_t callbackUs;
+
+  uint32_t ms() const { return static_cast<uint32_t>(nowUs / 1000U); }
+
+  Config config(uint16_t powerUpMs) {
+    Config result = makeConfig(bus);
+    result.transfer = transfer;
+    result.transferUser = this;
+    result.powerUpDelayMs = powerUpMs;
+    return result;
+  }
+
+  static TransferResult transfer(const TransferRequest& request, void* user) {
+    auto& clock = *static_cast<AttachClock*>(user);
+    clock.nowUs += clock.callbackUs;
+    clock.bus.callbackCompletedMs = clock.ms();
+    return modelTransfer(request, &clock.bus);
+  }
+};
+
+void test_attach_waits_cover_fractional_milliseconds() {
+  struct Case {
+    uint32_t baseMs;
+    uint16_t powerUpMs;
+    uint16_t admissionUs;
+    uint16_t callbackUs;
+    uint16_t dispatchMs[6];
+  };
+  const Case cases[] = {
+      {0, 30, 999, 999, {31, 62, 563, 565, 567, 569}},
+      {0, 30, 0, 1000, {31, 63, 565, 568, 571, 574}},
+      {0, 30, 999, 1999, {31, 63, 565, 568, 571, 574}},
+      {0, 1000, 999, 999, {1001, 1032, 1533, 1535, 1537, 1539}},
+      {0U - 565U, 30, 999, 999, {31, 62, 563, 565, 567, 569}},
+  };
+  const uint16_t commands[] = {cmd::CMD_WAKE_UP, cmd::CMD_STOP_PERIODIC_MEASUREMENT,
+                               cmd::CMD_GET_SERIAL_NUMBER, 0U, cmd::CMD_GET_SENSOR_VARIANT, 0U};
+  for (const Case& item : cases) {
+    const uint64_t baseUs = static_cast<uint64_t>(item.baseMs) * 1000U;
+    AttachClock clock{{}, baseUs + item.admissionUs, item.callbackUs};
+    Device device;
+    TEST_ASSERT_TRUE(device.begin(clock.config(item.powerUpMs)).ok());
+    const OperationId id = startJob(device, OperationRequest::make(OperationKind::ATTACH),
+                                    clock.ms(), clock.ms() + 3000U);
+    const uint16_t nominalMs[] = {item.powerUpMs, 30, 500, 1, 1, 1};
+    for (size_t i = 0; i < 6U; ++i) {
+      const uint64_t originUs = clock.nowUs;
+      const uint64_t dueUs = baseUs + item.dispatchMs[i] * 1000U;
+      // Check both ends of the old eligible tick, including across wrap.
+      clock.nowUs = dueUs - 1000U;
+      TEST_ASSERT_EQUAL_UINT8(0U, device.poll(clock.ms(), 1U).callbacksUsed);
+      clock.nowUs = dueUs - 1U;
+      const PollResult early = device.poll(clock.ms(), 1U);
+      TEST_ASSERT_EQUAL_UINT8(0U, early.callbacksUsed);
+      TEST_ASSERT_EQUAL_UINT32(i, clock.bus.calls);
+      TEST_ASSERT_EQUAL_UINT32(item.baseMs + item.dispatchMs[i], early.nextDueMs);
+
+      clock.nowUs = dueUs;
+      TEST_ASSERT_EQUAL_UINT8(1U, device.poll(clock.ms(), 1U).callbacksUsed);
+      TEST_ASSERT_EQUAL_UINT32(i + 1U, clock.bus.calls);
+      TEST_ASSERT_EQUAL_HEX16(commands[i], clock.bus.trace[i].command);
+      const uint64_t dispatchUs = clock.nowUs - item.callbackUs;
+      const uint64_t expectedGapUs = nominalMs[i] * 1000U + 1000U - originUs % 1000U;
+      TEST_ASSERT_EQUAL_UINT64(expectedGapUs, dispatchUs - originUs);
+    }
+    const OperationResult result = takeTerminal(device, id);
+    TEST_ASSERT_TRUE(result.status.ok());
+    TEST_ASSERT_EQUAL_UINT32(item.baseMs, result.startedMs);
+    TEST_ASSERT_EQUAL_UINT32(clock.ms(), result.completedMs);
+    TEST_ASSERT_EQUAL_UINT32(clock.ms(), device.healthSnapshot().lastTransferOkMs);
+    TEST_ASSERT_EQUAL_UINT32(1U, device.healthSnapshot().expectedNacks);
+    TEST_ASSERT_TRUE(device.runtimeSnapshot().nextSafeCommandValid);
+    TEST_ASSERT_EQUAL_UINT32(clock.ms() + 2U, device.runtimeSnapshot().nextSafeCommandMs);
+  }
+}
+
+void test_cancelled_attach_retains_stop_gate_across_rebind_and_wrap() {
+  const OperationRequest attach = OperationRequest::make(OperationKind::ATTACH);
+  for (uint8_t wrap = 0U; wrap < 2U; ++wrap) {
+    const uint32_t baseMs = wrap ? 0U - 563U : 0U;
+    const uint64_t baseUs = static_cast<uint64_t>(baseMs) * 1000U;
+    for (uint8_t rebind = 0U; rebind < 2U; ++rebind) {
+      AttachClock clock{{}, baseUs + 999U, 999U};
+      Device device;
+      TEST_ASSERT_TRUE(device.begin(clock.config(30U)).ok());
+      const OperationId id = startJob(device, attach, clock.ms(), baseMs + 3000U);
+      clock.nowUs = baseUs + 31000U;
+      TEST_ASSERT_EQUAL_UINT8(1U, device.poll(clock.ms(), 1U).callbacksUsed);
+      clock.nowUs = baseUs + 62000U;
+      TEST_ASSERT_EQUAL_UINT8(1U, device.poll(clock.ms(), 1U).callbacksUsed);
+      TEST_ASSERT_EQUAL_HEX16(cmd::CMD_STOP_PERIODIC_MEASUREMENT, clock.bus.trace[1].command);
+      TEST_ASSERT_TRUE(device.cancel(id, clock.ms()).ok());
+      const OperationResult result = takeTerminal(device, id);
+      TEST_ASSERT_EQUAL(static_cast<uint8_t>(OperationOutcome::CANCELLED),
+                        static_cast<uint8_t>(result.outcome));
+      TEST_ASSERT_EQUAL_UINT32(baseMs + 62U, result.completedMs);
+      if (rebind) {
+        device.end();
+        TEST_ASSERT_TRUE(device.begin(clock.config(30U)).ok());
+      }
+      const RuntimeSnapshot runtime = device.runtimeSnapshot();
+      TEST_ASSERT_TRUE(runtime.nextSafeCommandValid);
+      TEST_ASSERT_EQUAL_UINT32(baseMs + 563U, runtime.nextSafeCommandMs);
+      OperationId rejected;
+      clock.nowUs = baseUs + 562000U;
+      assertNoIoStatus(device.start(attach, OperationOptions{2U, clock.ms(), baseMs + 3000U},
+                                    rejected), clock.bus, 2U, Err::BUSY);
+      clock.nowUs += 1000U;
+      startJob(device, attach, clock.ms(), baseMs + 3000U, 2U);
+      TEST_ASSERT_EQUAL_UINT32(2U, clock.bus.calls);
+    }
+  }
+}
+
 void test_poll_budget_zero_never_touches_transport() {
   ModelTransport bus;
   Device device;
@@ -1151,7 +1256,7 @@ void test_next_poll_due_reports_deadline_before_sensor_wait() {
       }
       nowMs = wrap != 0U ? UINT32_MAX - 4U : nowMs + 1U;
       const uint32_t deadlineMs = nowMs + 5U; // Exactly zero in the wrap case.
-      const uint32_t sensorSafeMs = nowMs + item.sensorWaitMs;
+      const uint32_t sensorSafeMs = nowMs + item.sensorWaitMs + 1U;
       const size_t expectedCallbacks = item.kind == OperationKind::ATTACH ? 0U : 1U;
       resetOperationTrace(bus);
       const OperationId id = startJob(
@@ -1197,6 +1302,39 @@ void test_next_poll_due_reports_deadline_before_sensor_wait() {
                           static_cast<uint8_t>(rejected.code));
         TEST_ASSERT_EQUAL_UINT32(expectedCallbacks, operationCalls(bus));
       }
+    }
+  }
+}
+
+void test_read_deadline_wins_at_guarded_response_boundary() {
+  // The response is due two ticks after the command. Vary only the deadline.
+  for (uint32_t budgetMs = 1U; budgetMs <= 3U; ++budgetMs) {
+    ModelTransport bus;
+    Device device;
+    bindDevice(device, bus);
+    uint32_t nowMs = 10U;
+    attachDevice(device, bus, nowMs);
+    resetOperationTrace(bus);
+    const uint32_t deadlineMs = nowMs + budgetMs;
+    const OperationId id = startJob(device, OperationRequest::make(OperationKind::READ_DATA_READY),
+                                    nowMs, deadlineMs);
+    TEST_ASSERT_EQUAL_UINT8(0U, pollChecked(device, bus, nowMs, 0U).callbacksUsed);
+    const PollResult sent = pollChecked(device, bus, nowMs, UINT8_MAX);
+    TEST_ASSERT_EQUAL_UINT8(1U, sent.callbacksUsed);
+    TEST_ASSERT_EQUAL_UINT32(budgetMs, bus.trace[bus.operationCallBase].timeoutMs);
+    TEST_ASSERT_EQUAL_UINT32(nowMs + 2U, device.runtimeSnapshot().nextSafeCommandMs);
+    TEST_ASSERT_EQUAL_UINT32(budgetMs < 2U ? deadlineMs : nowMs + 2U, sent.nextDueMs);
+    const PollResult end = pollChecked(device, bus, sent.nextDueMs, UINT8_MAX);
+    const OperationResult result = takeTerminal(device, id);
+    TEST_ASSERT_EQUAL_UINT32(deadlineMs, result.deadlineMs);
+    TEST_ASSERT_EQUAL_UINT32(sent.nextDueMs, result.completedMs);
+    if (budgetMs <= 2U) {
+      TEST_ASSERT_EQUAL_UINT8(0U, end.callbacksUsed);
+      TEST_ASSERT_EQUAL(static_cast<uint8_t>(Err::TIMEOUT), static_cast<uint8_t>(result.status.code));
+    } else {
+      TEST_ASSERT_TRUE(result.status.ok());
+      TEST_ASSERT_EQUAL_UINT8(1U, end.callbacksUsed);
+      TEST_ASSERT_EQUAL_UINT32(1U, bus.trace[bus.operationCallBase + 1U].timeoutMs);
     }
   }
 }
@@ -1257,11 +1395,7 @@ void test_cancel_after_effectful_write_requires_reconciliation_and_no_retry() {
   resetOperationTrace(bus);
   const OperationId id = startJob(device, OperationRequest::make(OperationKind::SINGLE_SHOT),
                                   nowMs, nowMs + 6000, 20);
-  PollResult poll = pollChecked(device, bus, nowMs, 1);
-  while (operationCalls(bus) == 0) {
-    nowMs = poll.nextDueMs != 0 ? poll.nextDueMs : nowMs + 1U;
-    poll = pollChecked(device, bus, nowMs, 1);
-  }
+  driveUntilCallbacks(device, bus, nowMs, 1U);
   TEST_ASSERT_EQUAL_UINT32(1U,
                            countCommand(bus, bus.operationCallBase, cmd::CMD_MEASURE_SINGLE_SHOT));
   TEST_ASSERT_TRUE(device.cancel(id, nowMs + 1U).ok());
@@ -1604,6 +1738,7 @@ void test_not_ready_fetch_is_terminal_no_data_without_hidden_retry() {
   TEST_ASSERT_EQUAL(static_cast<uint8_t>(Err::MEASUREMENT_NOT_READY),
                     static_cast<uint8_t>(result.status.code));
   TEST_ASSERT_EQUAL_UINT32(2U, operationCalls(bus));
+  TEST_ASSERT_EQUAL_UINT32(2U, result.completedMs - result.startedMs);
 }
 
 void test_fixed_point_sample_take_and_peek_contract() {
@@ -1836,6 +1971,8 @@ void test_setting_write_readback_dirty_and_no_unchanged_rewrite() {
                                            nowMs, 1000, 72);
   TEST_ASSERT_EQUAL(static_cast<uint8_t>(OperationOutcome::SUCCEEDED),
                     static_cast<uint8_t>(same.outcome));
+  TEST_ASSERT_EQUAL_UINT8(2U, same.callbacksUsed);
+  TEST_ASSERT_EQUAL_UINT32(2U, same.completedMs - same.startedMs);
   TEST_ASSERT_EQUAL_UINT32(0U,
                            countCommand(bus, beforeSame, cmd::CMD_SET_TEMPERATURE_OFFSET));
 }
@@ -2010,6 +2147,7 @@ void test_runtime_pressure_does_not_create_eeprom_work() {
                     static_cast<uint8_t>(persist.outcome));
   TEST_ASSERT_EQUAL(static_cast<uint8_t>(EffectState::NOT_ATTEMPTED),
                     static_cast<uint8_t>(persist.effect));
+  TEST_ASSERT_EQUAL_UINT32(persist.startedMs, persist.completedMs);
   TEST_ASSERT_EQUAL_UINT32(0U, operationCalls(bus));
   TEST_ASSERT_EQUAL_UINT32(0U, bus.persistWrites);
 }
@@ -2241,6 +2379,7 @@ void test_transport_contradictions_and_spacing_are_conservative() {
     (void)takeTerminal(device, failed);
     const RuntimeSnapshot spacing = device.runtimeSnapshot();
     TEST_ASSERT_TRUE(spacing.nextSafeCommandValid);
+    TEST_ASSERT_EQUAL_UINT32(nowMs + 2U, spacing.nextSafeCommandMs);
     const size_t before = bus.calls;
     OperationId blocked = {};
     assertNoIoStatus(
@@ -2494,15 +2633,7 @@ void test_cancelled_long_operation_blocks_rebind_until_sensor_safe() {
   const OperationId selfTest = startJob(
       device, OperationRequest::make(OperationKind::SELF_TEST), nowMs,
       nowMs + 12000U, 250);
-  while (operationCalls(bus) == 0U) {
-    const PollResult poll = pollChecked(device, bus, nowMs, 1U);
-    if (operationCalls(bus) == 0U && poll.nextDueMs != 0U &&
-        !timeReached(nowMs, poll.nextDueMs)) {
-      nowMs = poll.nextDueMs;
-    } else if (operationCalls(bus) == 0U) {
-      ++nowMs;
-    }
-  }
+  driveUntilCallbacks(device, bus, nowMs, 1U);
   TEST_ASSERT_TRUE(device.cancel(selfTest, nowMs).ok());
   (void)takeTerminal(device, selfTest);
   const RuntimeSnapshot safety = device.runtimeSnapshot();
@@ -2701,42 +2832,44 @@ void test_each_runtime_and_maintenance_stage_fails_without_hidden_retry() {
   struct ProcedureCase {
     OperationRequest request;
     Preparation preparation;
+    uint8_t callbacks;
+    uint32_t maxWaitMs;
   };
   const ProcedureCase procedures[] = {
-      {OperationRequest::make(OperationKind::READ_IDENTITY), Preparation::IDLE},
-      {OperationRequest::make(OperationKind::READ_SENSOR_VARIANT), Preparation::IDLE},
-      {OperationRequest::make(OperationKind::START_PERIODIC), Preparation::IDLE},
-      {OperationRequest::make(OperationKind::START_LOW_POWER_PERIODIC), Preparation::IDLE},
-      {OperationRequest::make(OperationKind::STOP_PERIODIC), Preparation::PERIODIC},
-      {OperationRequest::make(OperationKind::READ_DATA_READY), Preparation::IDLE},
-      {OperationRequest::make(OperationKind::FETCH_SAMPLE), Preparation::PERIODIC},
-      {OperationRequest::make(OperationKind::SINGLE_SHOT), Preparation::IDLE},
-      {OperationRequest::make(OperationKind::SINGLE_SHOT_RHT_ONLY), Preparation::IDLE},
-      {OperationRequest::make(OperationKind::READ_TEMPERATURE_OFFSET), Preparation::IDLE},
-      {OperationRequest::setTemperatureOffsetMilliC(4000), Preparation::IDLE},
-      {OperationRequest::make(OperationKind::READ_SENSOR_ALTITUDE), Preparation::IDLE},
-      {OperationRequest::setSensorAltitudeM(123), Preparation::IDLE},
-      {OperationRequest::make(OperationKind::READ_AMBIENT_PRESSURE), Preparation::IDLE},
-      {OperationRequest::setAmbientPressurePa(100000), Preparation::IDLE},
-      {OperationRequest::make(OperationKind::READ_ASC_ENABLED), Preparation::IDLE},
-      {OperationRequest::setAscEnabled(false), Preparation::IDLE},
-      {OperationRequest::make(OperationKind::READ_ASC_TARGET), Preparation::IDLE},
-      {OperationRequest::setAscTargetPpm(500), Preparation::IDLE},
-      {OperationRequest::make(OperationKind::READ_ASC_INITIAL_PERIOD), Preparation::IDLE},
-      {OperationRequest::setAscInitialPeriodHours(48), Preparation::IDLE},
-      {OperationRequest::make(OperationKind::READ_ASC_STANDARD_PERIOD), Preparation::IDLE},
-      {OperationRequest::setAscStandardPeriodHours(160), Preparation::IDLE},
-      {OperationRequest::make(OperationKind::READ_CONFIGURATION), Preparation::IDLE},
-      {OperationRequest::make(OperationKind::POWER_DOWN), Preparation::IDLE},
-      {OperationRequest::make(OperationKind::WAKE_UP), Preparation::POWER_DOWN},
-      {OperationRequest::make(OperationKind::REINIT), Preparation::IDLE},
-      {OperationRequest::make(OperationKind::SELF_TEST), Preparation::IDLE},
-      {OperationRequest::forcedRecalibration(400), Preparation::IDLE},
-      {OperationRequest::persistSettings(), Preparation::DIRTY_CONFIGURATION},
-      {OperationRequest::factoryReset(), Preparation::IDLE},
-      {OperationRequest::diagnosticReadWords(0x1234U, 1U), Preparation::IDLE},
-      {OperationRequest::diagnosticWriteCommand(0x1234U), Preparation::IDLE},
-      {OperationRequest::diagnosticWriteWord(0x1234U, 0xBEEFU), Preparation::IDLE},
+      {OperationRequest::make(OperationKind::READ_IDENTITY), Preparation::IDLE, 4U, 6U},
+      {OperationRequest::make(OperationKind::READ_SENSOR_VARIANT), Preparation::IDLE, 2U, 2U},
+      {OperationRequest::make(OperationKind::START_PERIODIC), Preparation::IDLE, 1U, 2U},
+      {OperationRequest::make(OperationKind::START_LOW_POWER_PERIODIC), Preparation::IDLE, 1U, 2U},
+      {OperationRequest::make(OperationKind::STOP_PERIODIC), Preparation::PERIODIC, 1U, 501U},
+      {OperationRequest::make(OperationKind::READ_DATA_READY), Preparation::IDLE, 2U, 2U},
+      {OperationRequest::make(OperationKind::FETCH_SAMPLE), Preparation::PERIODIC, 4U, 6U},
+      {OperationRequest::make(OperationKind::SINGLE_SHOT), Preparation::IDLE, 5U, 5007U},
+      {OperationRequest::make(OperationKind::SINGLE_SHOT_RHT_ONLY), Preparation::IDLE, 5U, 57U},
+      {OperationRequest::make(OperationKind::READ_TEMPERATURE_OFFSET), Preparation::IDLE, 2U, 2U},
+      {OperationRequest::setTemperatureOffsetMilliC(4000), Preparation::IDLE, 5U, 8U},
+      {OperationRequest::make(OperationKind::READ_SENSOR_ALTITUDE), Preparation::IDLE, 2U, 2U},
+      {OperationRequest::setSensorAltitudeM(123), Preparation::IDLE, 5U, 8U},
+      {OperationRequest::make(OperationKind::READ_AMBIENT_PRESSURE), Preparation::IDLE, 2U, 2U},
+      {OperationRequest::setAmbientPressurePa(100000), Preparation::IDLE, 5U, 8U},
+      {OperationRequest::make(OperationKind::READ_ASC_ENABLED), Preparation::IDLE, 2U, 2U},
+      {OperationRequest::setAscEnabled(false), Preparation::IDLE, 5U, 8U},
+      {OperationRequest::make(OperationKind::READ_ASC_TARGET), Preparation::IDLE, 2U, 2U},
+      {OperationRequest::setAscTargetPpm(500), Preparation::IDLE, 5U, 8U},
+      {OperationRequest::make(OperationKind::READ_ASC_INITIAL_PERIOD), Preparation::IDLE, 2U, 2U},
+      {OperationRequest::setAscInitialPeriodHours(48), Preparation::IDLE, 5U, 8U},
+      {OperationRequest::make(OperationKind::READ_ASC_STANDARD_PERIOD), Preparation::IDLE, 2U, 2U},
+      {OperationRequest::setAscStandardPeriodHours(160), Preparation::IDLE, 5U, 8U},
+      {OperationRequest::make(OperationKind::READ_CONFIGURATION), Preparation::IDLE, 14U, 26U},
+      {OperationRequest::make(OperationKind::POWER_DOWN), Preparation::IDLE, 1U, 2U},
+      {OperationRequest::make(OperationKind::WAKE_UP), Preparation::POWER_DOWN, 5U, 37U},
+      {OperationRequest::make(OperationKind::REINIT), Preparation::IDLE, 5U, 37U},
+      {OperationRequest::make(OperationKind::SELF_TEST), Preparation::IDLE, 2U, 10001U},
+      {OperationRequest::forcedRecalibration(400), Preparation::IDLE, 2U, 401U},
+      {OperationRequest::persistSettings(), Preparation::DIRTY_CONFIGURATION, 1U, 801U},
+      {OperationRequest::factoryReset(), Preparation::IDLE, 5U, 1207U},
+      {OperationRequest::diagnosticReadWords(0x1234U, 1U), Preparation::IDLE, 2U, 2U},
+      {OperationRequest::diagnosticWriteCommand(0x1234U), Preparation::IDLE, 1U, 2U},
+      {OperationRequest::diagnosticWriteWord(0x1234U, 0xBEEFU), Preparation::IDLE, 1U, 2U},
   };
 
   uint32_t requestId = 300;
@@ -2764,13 +2897,31 @@ void test_each_runtime_and_maintenance_stage_fails_without_hidden_retry() {
                     20000, requestId++, UINT8_MAX);
     TEST_ASSERT_EQUAL(static_cast<uint8_t>(OperationOutcome::SUCCEEDED),
                       static_cast<uint8_t>(baseline.outcome));
+    const OperationKind kind = procedure.request.kind;
+    const OperationLimits limits = Device::limits(kind);
+    TEST_ASSERT_EQUAL_UINT8(procedure.callbacks, limits.maxCallbacks);
+    TEST_ASSERT_EQUAL_UINT8(0U, limits.maxRetries);
+    TEST_ASSERT_EQUAL_UINT32(procedure.maxWaitMs, limits.maxWaitMs);
     const size_t transferCount = operationCalls(baselineBus);
-    TEST_ASSERT_TRUE(transferCount > 0U);
-    TEST_ASSERT_TRUE(
-        transferCount <= Device::limits(procedure.request.kind).maxCallbacks);
-    TEST_ASSERT_TRUE(
-        (baseline.completedMs - baseline.startedMs) <=
-        Device::limits(procedure.request.kind).maxWaitMs);
+    TEST_ASSERT_EQUAL_UINT32(procedure.callbacks, transferCount);
+    // Diagnostic writes finish immediately and retain only the spacing gate.
+    const bool diagnosticWrite = kind == OperationKind::DIAGNOSTIC_WRITE_COMMAND ||
+                                 kind == OperationKind::DIAGNOSTIC_WRITE_WORD;
+    TEST_ASSERT_EQUAL_UINT32(diagnosticWrite ? 0U : procedure.maxWaitMs,
+                             baseline.completedMs - baseline.startedMs);
+    if (diagnosticWrite) {
+      const RuntimeSnapshot runtime = baselineDevice.runtimeSnapshot();
+      TEST_ASSERT_TRUE(runtime.nextSafeCommandValid);
+      TEST_ASSERT_EQUAL_UINT32(baseline.completedMs + 2U, runtime.nextSafeCommandMs);
+      const size_t before = baselineBus.calls;
+      const OperationRequest attach = OperationRequest::make(OperationKind::ATTACH);
+      OperationId blocked;
+      assertNoIoStatus(baselineDevice.start(attach,
+          OperationOptions{requestId++, baseline.completedMs + 1U, baselineNow + 1000U},
+          blocked), baselineBus, before, Err::BUSY);
+      startJob(baselineDevice, attach, baseline.completedMs + 2U, baselineNow + 1000U, requestId++);
+      TEST_ASSERT_EQUAL_UINT32(before, baselineBus.calls);
+    }
 
     for (size_t failedStage = 1; failedStage <= transferCount; ++failedStage) {
       ModelTransport bus;
@@ -2860,7 +3011,7 @@ void test_cancellation_between_each_transfer_phase_is_terminal() {
             operationCalls(bus) >= cancelAfter) {
           break;
         }
-        if (poll.nextDueMs != 0U && !timeReached(nowMs, poll.nextDueMs)) {
+        if (!timeReached(nowMs, poll.nextDueMs)) {
           nowMs = poll.nextDueMs;
         } else {
           ++nowMs;
@@ -2973,14 +3124,17 @@ void test_scheduled_wait_topologies_handle_clock_wrap() {
     ModelTransport bus;
     Device device;
     bindDevice(device, bus);
-    uint32_t nowMs = 0xFFFFFDCBU;
+    // Reserve the guarded attach and final response spacing. The shortest
+    // command under test then has its response due at tick zero.
+    const uint32_t startedMs = 0U - 2U;
+    uint32_t nowMs = startedMs - 569U - 2U;
     attachDevice(device, bus, nowMs, requestId++);
-    TEST_ASSERT_TRUE(nowMs >= 0xFFFFF000U);
-    const uint32_t startedMs = nowMs;
+    TEST_ASSERT_EQUAL_UINT32(startedMs, nowMs);
     const OperationResult result = completeJob(device, bus, request, nowMs,
                                                30000U, requestId++);
     TEST_ASSERT_EQUAL(static_cast<uint8_t>(OperationOutcome::SUCCEEDED),
                       static_cast<uint8_t>(result.outcome));
+    TEST_ASSERT_TRUE(result.completedMs < startedMs);
     TEST_ASSERT_TRUE(nowMs < startedMs);
   }
 }
@@ -3147,12 +3301,12 @@ void test_terminal_phases_identify_pending_responses_and_wake_verification() {
     const OperationId id = startJob(device, item.request, nowMs, nowMs + 10000U,
                                     requestId++);
     const PollResult pending = driveUntilCallbacks(device, bus, nowMs, item.callbacks);
-    TEST_ASSERT_EQUAL_UINT32(nowMs + 1U, pending.nextDueMs);
+    TEST_ASSERT_EQUAL_UINT32(nowMs + 2U, pending.nextDueMs);
     const size_t before = bus.calls;
-    const PollResult early = pollChecked(device, bus, nowMs, UINT8_MAX);
+    const PollResult early = pollChecked(device, bus, nowMs + 1U, UINT8_MAX);
     TEST_ASSERT_EQUAL_UINT32(before, bus.calls);
     TEST_ASSERT_EQUAL_UINT32(pending.nextDueMs, early.nextDueMs);
-    TEST_ASSERT_TRUE(device.cancel(id, nowMs).ok());
+    TEST_ASSERT_TRUE(device.cancel(id, nowMs + 1U).ok());
     TEST_ASSERT_EQUAL_UINT32(before, bus.calls);
     const OperationResult result = takeTerminal(device, id);
     TEST_ASSERT_EQUAL(static_cast<uint8_t>(item.phase),
@@ -3257,10 +3411,10 @@ void test_later_callback_timestamp_does_not_advance_owner_clock_watermark() {
     ModelTransport bus;
     Device device;
     bindDevice(device, bus);
-    uint32_t nowMs = 10U;
+    uint32_t nowMs = completionAction == 0U ? UINT32_MAX - 1000U : 10U;
     attachDevice(device, bus, nowMs);
     resetOperationTrace(bus);
-    const uint32_t sampledOwnerMs = nowMs;
+    const uint32_t sampledOwnerMs = completionAction == 0U ? 0U - 7U : nowMs;
     const uint32_t completedMs = sampledOwnerMs + 7U;
     faultRelativeCall(bus, 1U, TransferCode::OK, TransferDisposition::COMPLETE,
                       true, false, completedMs);
@@ -3268,16 +3422,16 @@ void test_later_callback_timestamp_does_not_advance_owner_clock_watermark() {
         device, OperationRequest::make(OperationKind::READ_DATA_READY),
         sampledOwnerMs, sampledOwnerMs + 100U, 10700U + completionAction);
     const PollResult sent = pollChecked(device, bus, sampledOwnerMs);
-    TEST_ASSERT_EQUAL_UINT32(completedMs + 1U, sent.nextDueMs);
+    TEST_ASSERT_EQUAL_UINT32(completedMs + 2U, sent.nextDueMs);
     TEST_ASSERT_EQUAL_UINT32(completedMs, device.healthSnapshot().lastTransferOkMs);
     const size_t before = bus.calls;
     const PollResult repeated = pollChecked(device, bus, sampledOwnerMs, UINT8_MAX);
     TEST_ASSERT_TRUE(repeated.status.inProgress());
     TEST_ASSERT_EQUAL_UINT32(before, bus.calls);
-    TEST_ASSERT_EQUAL_UINT32(completedMs + 1U, repeated.nextDueMs);
+    TEST_ASSERT_EQUAL_UINT32(completedMs + 2U, repeated.nextDueMs);
 
     if (completionAction == 0U) {
-      nowMs = completedMs + 1U;
+      nowMs = completedMs + 2U;
       driveUntilTerminal(device, bus, nowMs);
       TEST_ASSERT_TRUE(takeTerminal(device, id).status.ok());
     } else {
@@ -3312,6 +3466,9 @@ void test_idle_and_retained_result_polls_observe_clock_across_long_uptime() {
       TEST_ASSERT_TRUE(takeTerminal(device, id).status.ok());
     }
     const size_t before = bus.calls;
+    ++nowMs;
+    (void)pollChecked(device, bus, nowMs, UINT8_MAX);
+    TEST_ASSERT_TRUE(device.runtimeSnapshot().nextSafeCommandValid);
     ++nowMs;
     (void)pollChecked(device, bus, nowMs, UINT8_MAX);
     TEST_ASSERT_FALSE(device.runtimeSnapshot().nextSafeCommandValid);
@@ -3349,16 +3506,16 @@ void test_cancel_keeps_spacing_after_late_setting_preread_completion() {
                                   nowMs, nowMs + 100U, 10810U);
   driveUntilCallbacks(device, bus, nowMs, 2U);
   TEST_ASSERT_TRUE(nowMs < completedMs);
-  TEST_ASSERT_EQUAL_UINT32(completedMs + 1U,
+  TEST_ASSERT_EQUAL_UINT32(completedMs + 2U,
                            device.runtimeSnapshot().nextSafeCommandMs);
   const size_t before = bus.calls;
   TEST_ASSERT_TRUE(device.cancel(id, nowMs).ok());
   TEST_ASSERT_FALSE(takeTerminal(device, id).reconciliationRequired);
-  TEST_ASSERT_EQUAL_UINT32(completedMs + 1U,
+  TEST_ASSERT_EQUAL_UINT32(completedMs + 2U,
                            device.runtimeSnapshot().nextSafeCommandMs);
   OperationId rejected = {};
   assertNoIoStatus(device.start(OperationRequest::make(OperationKind::READ_DATA_READY),
-                                OperationOptions{10811U, completedMs,
+                                OperationOptions{10811U, completedMs + 1U,
                                                  completedMs + 100U}, rejected),
                    bus, before, Err::BUSY);
 }
@@ -3455,7 +3612,7 @@ void test_late_and_ambiguous_commands_retain_full_sensor_settle_windows() {
       const OperationResult result = takeTerminal(device, id);
       TEST_ASSERT_FALSE(result.status.ok());
       TEST_ASSERT_EQUAL_UINT8(item.callback, result.callbacksUsed);
-      const uint32_t safeMs = deadlineMs + item.settleMs;
+      const uint32_t safeMs = deadlineMs + item.settleMs + 1U;
       TEST_ASSERT_TRUE(device.runtimeSnapshot().nextSafeCommandValid);
       TEST_ASSERT_EQUAL_UINT32(safeMs, device.runtimeSnapshot().nextSafeCommandMs);
       const size_t before = bus.calls;
@@ -3586,7 +3743,7 @@ void test_reset_terminal_paths_clear_dirty_only_after_acknowledged_settle() {
           if (wrap != 0U) {
             nowMs = UINT32_MAX - 10U;
           }
-          const uint32_t settleAtMs = nowMs + item.settleMs;
+          const uint32_t settleAtMs = nowMs + item.settleMs + 1U;
           const uint32_t terminalMs = settleAtMs - 1U + boundary;
           const uint32_t deadlineMs = cancel != 0U ? settleAtMs + 100U : terminalMs;
           resetOperationTrace(bus);
@@ -3598,8 +3755,9 @@ void test_reset_terminal_paths_clear_dirty_only_after_acknowledged_settle() {
                                    sent.nextDueMs);
           TEST_ASSERT_EQUAL_UINT32(settleAtMs, device.runtimeSnapshot().nextSafeCommandMs);
           TEST_ASSERT_EQUAL_HEX16(dirtyMask, device.configurationSnapshot().dirtyMask);
-          const bool persistenceUncertain =
-              device.configurationSnapshot().persistenceIndeterminate;
+          const bool persistenceUncertain = item.request.kind == OperationKind::FACTORY_RESET;
+          TEST_ASSERT_EQUAL(persistenceUncertain,
+                            device.configurationSnapshot().persistenceIndeterminate);
 
           if (cancel != 0U) {
             TEST_ASSERT_TRUE(device.cancel(id, terminalMs).ok());
@@ -3619,6 +3777,9 @@ void test_reset_terminal_paths_clear_dirty_only_after_acknowledged_settle() {
           TEST_ASSERT_EQUAL_HEX16(expectedDirty, result.value.configuration.dirtyMask);
           TEST_ASSERT_EQUAL(persistenceUncertain,
                             result.value.configuration.persistenceIndeterminate);
+          TEST_ASSERT_EQUAL(persistenceUncertain,
+                            device.configurationSnapshot().persistenceIndeterminate);
+          TEST_ASSERT_EQUAL_UINT32(terminalMs, result.completedMs);
 
           if (boundary != 0U && item.request.kind == OperationKind::REINIT) {
             nowMs = terminalMs;
@@ -3766,7 +3927,7 @@ void test_execution_waits_match_numeric_datasheet_boundaries() {
     const PollResult sent = pollChecked(device, bus, nowMs, UINT8_MAX);
     TEST_ASSERT_EQUAL_UINT32(1U, operationCalls(bus));
     TEST_ASSERT_EQUAL_HEX16(item.command, bus.trace[bus.operationCallBase].command);
-    const uint32_t dueMs = nowMs + item.waitMs;
+    const uint32_t dueMs = nowMs + item.waitMs + 1U;
     TEST_ASSERT_EQUAL_UINT32(dueMs, sent.nextDueMs);
     TEST_ASSERT_EQUAL_UINT32(dueMs, device.runtimeSnapshot().nextSafeCommandMs);
     const PollResult early = pollChecked(device, bus, dueMs - 1U, UINT8_MAX);
@@ -4172,7 +4333,7 @@ void test_malformed_transport_evidence_cannot_bypass_reconciliation_or_settle() 
                       static_cast<uint8_t>(result.status.code));
     TEST_ASSERT_TRUE(result.reconciliationRequired);
     TEST_ASSERT_EQUAL_UINT8(1U, result.callbacksUsed);
-    TEST_ASSERT_EQUAL_UINT32(nowMs + 10000U, device.runtimeSnapshot().nextSafeCommandMs);
+    TEST_ASSERT_EQUAL_UINT32(nowMs + 10001U, device.runtimeSnapshot().nextSafeCommandMs);
     TEST_ASSERT_EQUAL_UINT32(before.totalTransferFailures + 1U,
                             device.healthSnapshot().totalTransferFailures);
     TEST_ASSERT_EQUAL_UINT32(before.totalProtocolFailures + 1U,
@@ -4198,7 +4359,7 @@ void test_malformed_transport_evidence_cannot_bypass_reconciliation_or_settle() 
   TEST_ASSERT_FALSE(failed.status.ok());
   TEST_ASSERT_EQUAL_UINT8(1U, failed.callbacksUsed);
   TEST_ASSERT_EQUAL_UINT32(0U, device.healthSnapshot().expectedNacks);
-  TEST_ASSERT_EQUAL_UINT32(nowMs + 30U, device.runtimeSnapshot().nextSafeCommandMs);
+  TEST_ASSERT_EQUAL_UINT32(nowMs + 31U, device.runtimeSnapshot().nextSafeCommandMs);
 }
 
 void test_cli_diagnostic_workflows_are_bounded_and_deterministic() {
@@ -4274,12 +4435,15 @@ int main(int, char**) {
   RUN_TEST(test_config_validation_boundaries_are_zero_io);
   RUN_TEST(test_start_is_zero_io_and_result_backpressure_is_exact);
   RUN_TEST(test_attach_budget_waiting_and_expected_wake_nack);
+  RUN_TEST(test_attach_waits_cover_fractional_milliseconds);
+  RUN_TEST(test_cancelled_attach_retains_stop_gate_across_rebind_and_wrap);
   RUN_TEST(test_poll_budget_zero_never_touches_transport);
   RUN_TEST(test_exactly_once_and_stale_result_do_not_modify_output);
   RUN_TEST(test_deadline_before_first_transfer_and_exact_boundary);
   RUN_TEST(test_deadline_after_callback_reports_timeout_without_retry);
   RUN_TEST(test_deadline_and_waits_handle_u32_wrap);
   RUN_TEST(test_next_poll_due_reports_deadline_before_sensor_wait);
+  RUN_TEST(test_read_deadline_wins_at_guarded_response_boundary);
   RUN_TEST(test_owner_clock_cannot_move_backwards);
   RUN_TEST(test_cancel_before_io_is_exact_and_prevents_stale_completion);
   RUN_TEST(test_cancel_after_effectful_write_requires_reconciliation_and_no_retry);

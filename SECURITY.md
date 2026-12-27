@@ -4,10 +4,10 @@
 
 | Version | Supported |
 | ------- | --------- |
-| 1.3.x release candidates | yes |
+| 2.0.x release candidates | yes |
 | Earlier development snapshots | no |
 
-The `1.3.2` manifest is currently staged for release-candidate validation; this
+The `2.0.0` manifest is currently staged for release-candidate validation; this
 table identifies supported development builds only. No GitHub release has been
 published, no future release number is assigned here, and no physical HIL pass
 is claimed.

@@ -46,8 +46,10 @@ struct TransferRequest {
 };
 
 /// Result of exactly one physical transport attempt.
-/// `completedMs` is in the same monotonic 32-bit clock domain supplied to
-/// operation start and poll calls.
+/// Sample `completedMs` at the end of the attempt, including on failure.
+/// Use the same monotonic clock as start and poll, rounded down to whole
+/// milliseconds and wrapped to 32 bits. The driver accounts for the lost
+/// fraction when scheduling waits. Do not adjust the reported timestamp.
 /// `NOT_STARTED` requires zero transferred bytes. `NO_EFFECT` may describe a
 /// partial write only when the adapter proves no effectful data was accepted;
 /// it cannot accompany a fully transferred effectful command. Counts exceeding
@@ -98,7 +100,8 @@ struct Config {
   /// Maximum time passed to one adapter attempt, in milliseconds; valid 1..1000.
   /// The driver reduces it when less time remains before the operation deadline.
   uint32_t transferTimeoutMs = 50;
-  /// Attach power-up wait in milliseconds; valid 30..1000, including endpoints.
+  /// Minimum delay from each attach admission, in ms (30..1000 inclusive).
+  /// The first transfer becomes eligible after `powerUpDelayMs + 1` clock ticks.
   uint16_t powerUpDelayMs = 30;
   /// Consecutive attempted transfer failures that report passive `OFFLINE`.
   /// Zero disables `OFFLINE`; failures still report `DEGRADED`.

@@ -53,7 +53,8 @@ One invocation means one physical attempt. The adapter must not retry. It must:
 4. Perform the requested write, read, or combined transfer exactly once.
 5. Return exact-transfer success only when all requested bytes completed.
 6. Return the best supported effect disposition and byte count.
-7. Set `completedMs` from the same 32-bit monotonic clock used by the owner.
+7. Sample `completedMs` after the attempt on the owner's monotonic clock.
+   Round down to whole milliseconds and wrap to 32 bits, including on failure.
 
 `request.timeoutMs` is capped by both `Config::transferTimeoutMs` and the
 remaining operation deadline. Honor the per-request value even when it is
@@ -84,12 +85,13 @@ zero I2C and does not create a task or configure a controller.
 
 `transferTimeoutMs` must be `1..1000` and `powerUpDelayMs` must be `30..1000`.
 Values are milliseconds. Keep the transfer timeout within the owner's per-slot
-latency budget. The driver enforces the fixed 1 ms SCD41 inter-command spacing.
+latency budget. The driver enforces at least 1 ms between transfer attempts.
 
 ### 2. Attach and reconcile
 
-Start `OperationKind::ATTACH` after power becomes available. Attach applies the
-power-up timing gate, reconciles an unknown retained sensor mode, reads the
+Start `OperationKind::ATTACH` once the supply reaches the power-up threshold.
+Every attach waits from admission, including recovery on an already powered
+bus. It reconciles an unknown retained sensor mode, reads the
 serial number and dedicated sensor-variant word, CRC-checks both responses, and
 requires the SCD41 variant when strict variant checking is enabled. Serial words
 are never interpreted as variant evidence. Do not publish samples or verified
@@ -127,6 +129,16 @@ completion timestamps. Keep every operation horizon below half the 32-bit range.
 The driver accepts any such finite deadline; the application owns queueing and
 scheduling slack. A practical minimum budget is the published sensor wait plus
 `maxCallbacks * transferTimeoutMs`, followed by an explicit owner margin.
+Recompute any fixed budgets from the current limits. If the deadline falls
+on the tick of the final step, expiry wins and that step cannot run.
+
+Use the same 1 ms resolution at admission, poll, cancellation and callback
+completion. For example, a completion at 560.999 ms has timestamp 560. Tick
+561 could arrive just 1 microsecond later. To guarantee a minimum wait of
+`W > 0` ms the driver schedules `originMs + W + 1` modulo 2^32, so a 1 ms
+wait in this example ends at tick 562. The phase and transfer gate share
+that time. Do not round timestamps up or add another tick to published limits.
+Immediate transitions, event timestamps and the absolute deadline are unchanged.
 
 For a 64-bit monotonic clock, validate that the remaining deadline is positive
 and at most `INT32_MAX` milliseconds before projecting now, deadline, poll,
@@ -209,9 +221,10 @@ argument, that result uses the last owner timestamp accepted by the driver.
 
 - `maxCallbacks`: total transport attempts in the complete operation
 - `maxRetries`: internal retries; currently zero
-- `maxWaitMs`: maximum cumulative sensor wait and mandatory inter-transaction
-  spacing after the operation is admitted. `start()` returns `BUSY` instead of
-  admitting work during a carried safety window from an earlier operation.
+- `maxWaitMs`: worst-case wait budget after admission, including one guard
+  tick per positive interval. It excludes transfer duration, owner latency
+  and any gate inherited from earlier work. A final response can leave a
+  gate for the next operation without delaying its own result.
 - `writesNonvolatile` and `destructive` flags
 
 Rare work is not forced into a steady-state latency. Self-test can wait 10 s,
@@ -224,23 +237,26 @@ Current per-operation limits are:
 
 | Operation group | Class | Max callbacks | Max wait ms | Completion evidence |
 | --- | --- | ---: | ---: | --- |
-| `ATTACH` | runtime | 6 | 1533 | configurable power-up bound, retained-mode reconciliation, and CRC-checked serial plus variant identity |
-| full identity read | steady | 4 | 3 | CRC-checked serial plus dedicated variant response |
-| variant, data-ready, individual setting reads | steady | 2 | 1 | CRC-checked typed response |
-| periodic start, low-power start, power-down | runtime | 1 | 1 | acknowledged command and resulting mode evidence |
-| stop periodic | runtime | 1 | 500 | acknowledged command plus zero-I2C settle |
-| fetch periodic sample | steady | 4 | 3 | ready result and, when ready, complete CRC-checked sample |
-| full single shot | runtime | 5 | 5003 | conversion plus complete sample read |
-| RHT-only single shot | runtime | 5 | 53 | complete RHT read with CO2 invalid |
-| individual setting write | runtime | 5 | 4 | write plus readback verification |
-| full configuration read | runtime, idle only | 14 | 13 | up to seven verified fields; partial mask on failure |
-| wake-up, reinit | runtime | 5 | 33 | settle plus serial/variant reconciliation read |
-| self-test | maintenance | 2 | 10000 | returned self-test word |
-| forced recalibration | maintenance | 2 | 400 | nonvolatile calibration history plus returned result word |
-| persist settings | maintenance | 1 | 800 | zero-write no-op when clean; otherwise acknowledged write and settle |
-| factory reset | maintenance | 5 | 1203 | reset settle plus serial/variant reconciliation read |
-| diagnostic word read | diagnostic | 2 | 1 | 1-3 CRC-checked words; state then requires attach |
-| diagnostic command/word write | diagnostic | 1 | 1 | acknowledged transfer; state then requires attach |
+| `ATTACH` | runtime | 6 | 1539 | power-up, wake, stop and CRC-checked serial and variant responses |
+| full identity read | steady | 4 | 6 | CRC-checked serial plus dedicated variant response |
+| variant, data-ready, individual setting reads | steady | 2 | 2 | CRC-checked typed response |
+| periodic start, low-power start, power-down | runtime | 1 | 2 | acknowledged command and resulting mode evidence |
+| stop periodic | runtime | 1 | 501 | acknowledged command plus zero-I2C settle |
+| fetch periodic sample | steady | 4 | 6 | ready result and, when ready, complete CRC-checked sample |
+| full single shot | runtime | 5 | 5007 | conversion plus complete sample read |
+| RHT-only single shot | runtime | 5 | 57 | complete RHT read with CO2 invalid |
+| individual setting write | runtime | 5 | 8 | write plus verification, or 2 ms for an unchanged two-callback path |
+| full configuration read | runtime, idle only | 14 | 26 | up to seven verified fields with a partial mask on failure |
+| wake-up, reinit | runtime | 5 | 37 | settle plus serial/variant reconciliation read |
+| self-test | maintenance | 2 | 10001 | returned self-test word |
+| forced recalibration | maintenance | 2 | 401 | nonvolatile calibration history plus returned result word |
+| persist settings | maintenance | 1 | 801 | no wait or write when clean, otherwise acknowledged write and settle |
+| factory reset | maintenance | 5 | 1207 | reset settle plus serial/variant reconciliation read |
+| diagnostic word read | diagnostic | 2 | 2 | 1-3 CRC-checked words followed by required attach |
+| diagnostic command/word write | diagnostic | 1 | 2 | result at acknowledgement, budget reserves spacing before attach |
+
+With the default power-up delay an attach schedules `31 + 31 + 501 + 3 * 2`
+or 569 ms of waits. The maximum uses 1001 ms for the first interval.
 
 Every row has `maxRetries == 0`. These values are also available at runtime;
 code should use `limits()` rather than duplicating them in a scheduler.

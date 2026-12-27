@@ -168,9 +168,9 @@ time, then perform a read with no repeated command bytes. Do not collapse those
 into a combined transaction unless the driver explicitly asks for one.
 
 Commands must not be sent while a preceding command is still being processed.
-Datasheet v1.7 states this as a rule but publishes no `tIDLE` number; the 1 ms
-spacing above is this driver's conservative choice, equal to the shortest
-published command execution time.
+Datasheet v1.7 §3.4 and Table 9 specify execution waits for individual
+commands. The driver also enforces a general 1 ms minimum between transfers,
+equal to the shortest published execution time.
 For read or send-command-and-fetch-result sequences, wait the documented
 execution time before issuing the read header.
 
@@ -194,6 +194,11 @@ Command words are not followed by CRC. The vendor CRC example gives
 
 ## Timing Rules
 
+The table gives nominal device times and the driver's minimum spacing.
+Power-up starts at the supply threshold (§3.1 and Table 7). The owner starts
+attach after reaching that threshold. For stop and serial number readout,
+see Tables 12 and 27 respectively.
+
 | Rule | Timing |
 | --- | --- |
 | Power-up settle before first command | up to 30 ms |
@@ -207,6 +212,14 @@ Command words are not followed by CRC. The vendor CRC example gives
 | Persist settings execution | 800 ms |
 | Factory reset execution | 1200 ms |
 | Self-test execution | 10000 ms |
+
+The owner clock rounds down to whole milliseconds. Each positive interval
+therefore gets one extra clock tick. For example, a serial command requires
+1 ms before its read header, so the read becomes eligible two ticks after
+the reported command completion. A stop requires 501 ticks. This guard
+leaves the sensor's measurement cadence unchanged. Use the
+[operation budgets](../integration/external-i2c-owner.md#operation-classes-and-admission)
+when setting deadlines.
 
 During command execution the sensor may NACK read attempts. The driver models
 these delays as observable, zero-I2C pending phases driven by caller polling,

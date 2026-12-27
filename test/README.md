@@ -48,6 +48,8 @@ Coverage includes:
   32-bit clock wrap across the distinct state-machine topologies
 - deadline-aware next-poll hints during sensor waits, including clock wrap,
   without shortening retained command-safety windows
+- exact callback and wait bounds for each operation, including immediate
+  diagnostic write completion with guarded next admission
 - successful execution and per-transfer fault injection for every public
   `OperationKind`
 - attach convergence, mode admission, expected NACKs, and retained safety gates
@@ -82,3 +84,20 @@ Coverage includes:
 
 Prefer public API assertions. Do not expose private driver state to make a test
 easy; observable snapshots and terminal results are part of the contract.
+
+## Timing regressions
+
+The attach fixture tracks a 64-bit microsecond timeline and gives the driver
+only the low 32 bits of whole milliseconds at admission, poll and callback
+completion. Each positive sensor wait includes one extra scheduler tick to
+cover the fraction lost at its origin. At 999 µs admission with 999 µs per
+callback, the six transfers must start at ticks 31, 62, 563, 565, 567 and
+569. The tests reject a callback anywhere in the preceding tick and check
+the elapsed microseconds at dispatch. They also cover aligned timestamps,
+later-tick completions, maximum power-up delay and a due tick of zero.
+
+Cancellation after stop must retain the gate across rebind. Reset and reinit
+tests check dirty state before, at and after guarded completion, including
+expiry without another execution step. Separate deadline tests ensure the
+guard never extends an owner deadline or a transfer timeout. These are host
+scheduling checks. Actual bus timing requires hardware measurements.

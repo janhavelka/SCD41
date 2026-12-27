@@ -50,32 +50,31 @@ CONFIGURATION_FIELDS = {
     "asc_initial": ("initial_h", "ASC_INITIAL_PERIOD", 0x20, 44, 48),
     "asc_standard": ("standard_h", "ASC_STANDARD_PERIOD", 0x40, 156, 160),
 }
-# Successful callback counts and mandatory minimum elapsed times, from the
-# owner engine's SCD41::limits()/phase sequences. Zero callbacks is legal only
-# for persistence with no dirty fields. ATTACH excludes any remaining initial
-# power-up interval: a later recover can begin after that interval has elapsed.
+# For each successful path, map callback count to minimum elapsed milliseconds.
+# Each positive wait includes one guard tick. ATTACH always starts with the
+# power-up phase, even on recovery (31 + 31 + 501 + 3 * 2 ms at the default).
 OPERATION_EVIDENCE = {
-    "ATTACH": ((6,), 533),
-    "READ_IDENTITY": ((4,), 3),
-    "READ_SENSOR_VARIANT": ((2,), 1),
-    "READ_DATA_READY": ((2,), 1),
-    "READ_CONFIGURATION": ((14,), 13),
-    "START_PERIODIC": ((1,), 1),
-    "START_LOW_POWER_PERIODIC": ((1,), 1),
-    "STOP_PERIODIC": ((1,), 500),
-    "FETCH_SAMPLE": ((4,), 3),
-    "SINGLE_SHOT": ((5,), 5000),
-    "SINGLE_SHOT_RHT_ONLY": ((5,), 50),
-    "POWER_DOWN": ((1,), 1),
-    "WAKE_UP": ((5,), 33),
-    "REINIT": ((5,), 33),
-    "SELF_TEST": ((2,), 10000),
-    "PERSIST_SETTINGS": ((0, 1), 800),
-    "FACTORY_RESET": ((5,), 1203),
+    "ATTACH": {6: 569},
+    "READ_IDENTITY": {4: 6},
+    "READ_SENSOR_VARIANT": {2: 2},
+    "READ_DATA_READY": {2: 2},
+    "READ_CONFIGURATION": {14: 26},
+    "START_PERIODIC": {1: 2},
+    "START_LOW_POWER_PERIODIC": {1: 2},
+    "STOP_PERIODIC": {1: 501},
+    "FETCH_SAMPLE": {4: 6},
+    "SINGLE_SHOT": {5: 5007},
+    "SINGLE_SHOT_RHT_ONLY": {5: 57},
+    "POWER_DOWN": {1: 2},
+    "WAKE_UP": {5: 37},
+    "REINIT": {5: 37},
+    "SELF_TEST": {2: 10001},
+    "PERSIST_SETTINGS": {0: 0, 1: 801},
+    "FACTORY_RESET": {5: 1207},
 }
 for _field, _kind, *_rest in CONFIGURATION_FIELDS.values():
-    OPERATION_EVIDENCE[f"READ_{_kind}"] = ((2,), 1)
-    OPERATION_EVIDENCE[f"SET_{_kind}"] = ((2, 5), 1)
+    OPERATION_EVIDENCE[f"READ_{_kind}"] = {2: 2}
+    OPERATION_EVIDENCE[f"SET_{_kind}"] = {2: 2, 5: 8}
 
 SERIAL_NUMBER_RE = re.compile(
     r"\bserial(?:_number)?\s*[:=]\s*(?:0x)?([0-9A-Fa-f]{12})\b",
@@ -531,14 +530,11 @@ def validate_evidence(step: Step, output: str, state: dict) -> dict[str, object]
         require(duration < budget < 0x80000000, "successful result reached or exceeded its deadline")
         require(result["op"] in OPERATION_EVIDENCE, "unrecognized operation evidence contract")
         callbacks = number(result, "callbacks")
-        allowed_callbacks, minimum_wait = OPERATION_EVIDENCE[result["op"]]
-        require(callbacks in allowed_callbacks, "callback count contradicts operation phase sequence")
-        if result["op"].startswith("SET_") and callbacks == 5:
-            minimum_wait = 4
+        minimum_waits = OPERATION_EVIDENCE[result["op"]]
+        require(callbacks in minimum_waits, "callback count contradicts operation phase sequence")
         if result["op"] == "PERSIST_SETTINGS" and callbacks == 0:
-            minimum_wait = 0
             require(result.get("effect") == "NOT_ATTEMPTED", "zero-callback persist falsely reports a write")
-        require(duration >= minimum_wait, "successful operation skipped its mandatory sensor wait")
+        require(duration >= minimum_waits[callbacks], "successful operation skipped its mandatory sensor wait")
         number(result, "detail")
         block_end = starts[index + 1][0] if index + 1 < len(starts) else len(clean)
         block = clean[result_at:block_end]

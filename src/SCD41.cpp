@@ -7,6 +7,12 @@
 namespace SCD41 {
 namespace {
 
+// A floored timestamp can precede the event by almost one millisecond.
+// Count an extra tick once per positive wait, never on an absolute timestamp.
+constexpr uint32_t guardedWaitMs(uint32_t minimumMs) {
+  return minimumMs == 0U ? 0U : minimumMs + 1U;
+}
+
 template <typename T>
 void incrementSaturating(T& value) {
   if (value != std::numeric_limits<T>::max()) {
@@ -413,6 +419,8 @@ Status SCD41::peekLatestSample(FixedSample& out) const {
 }
 
 OperationLimits SCD41::limits(OperationKind kind) {
+  constexpr uint32_t SHORT_WAIT_MS = guardedWaitMs(cmd::EXECUTION_TIME_SHORT_MS);
+  constexpr uint32_t IDENTITY_WAIT_MS = 3U * SHORT_WAIT_MS;
   OperationLimits limitsValue;
   limitsValue.maxRetries = 0;
   switch (kind) {
@@ -420,10 +428,10 @@ OperationLimits SCD41::limits(OperationKind kind) {
       // Worst case: the largest accepted power-up delay, the wake settle, the
       // stop settle, and the three short waits before serial/variant reads.
       limitsValue.maxCallbacks = 6;
-      limitsValue.maxWaitMs = cmd::POWER_UP_DELAY_MAX_MS +
-                              cmd::EXECUTION_TIME_POWER_UP_MS +
-                              cmd::EXECUTION_TIME_STOP_PERIODIC_MS +
-                              3U * cmd::EXECUTION_TIME_SHORT_MS;
+      limitsValue.maxWaitMs = guardedWaitMs(cmd::POWER_UP_DELAY_MAX_MS) +
+                              guardedWaitMs(cmd::EXECUTION_TIME_POWER_UP_MS) +
+                              guardedWaitMs(cmd::EXECUTION_TIME_STOP_PERIODIC_MS) +
+                              IDENTITY_WAIT_MS;
       break;
     case OperationKind::READ_DATA_READY:
     case OperationKind::READ_SENSOR_VARIANT:
@@ -435,36 +443,34 @@ OperationLimits SCD41::limits(OperationKind kind) {
     case OperationKind::READ_ASC_INITIAL_PERIOD:
     case OperationKind::READ_ASC_STANDARD_PERIOD:
       limitsValue.maxCallbacks = 2;
-      limitsValue.maxWaitMs = 1;
+      limitsValue.maxWaitMs = SHORT_WAIT_MS;
       limitsValue.operationClass = OperationClass::STEADY_STATE;
       break;
     case OperationKind::READ_IDENTITY:
       limitsValue.maxCallbacks = 4;
-      limitsValue.maxWaitMs = 3;
+      limitsValue.maxWaitMs = IDENTITY_WAIT_MS;
       limitsValue.operationClass = OperationClass::STEADY_STATE;
       break;
     case OperationKind::START_PERIODIC:
     case OperationKind::START_LOW_POWER_PERIODIC:
     case OperationKind::POWER_DOWN:
       limitsValue.maxCallbacks = 1;
-      limitsValue.maxWaitMs = 1;
+      limitsValue.maxWaitMs = SHORT_WAIT_MS;
       break;
     case OperationKind::STOP_PERIODIC:
       limitsValue.maxCallbacks = 1;
-      limitsValue.maxWaitMs = cmd::EXECUTION_TIME_STOP_PERIODIC_MS;
+      limitsValue.maxWaitMs = guardedWaitMs(_executionWaitMs(kind));
       break;
     case OperationKind::FETCH_SAMPLE:
       limitsValue.maxCallbacks = 4;
-      limitsValue.maxWaitMs = 3;
+      limitsValue.maxWaitMs = 3U * SHORT_WAIT_MS;
       limitsValue.operationClass = OperationClass::STEADY_STATE;
       break;
     case OperationKind::SINGLE_SHOT:
-      limitsValue.maxCallbacks = 5;
-      limitsValue.maxWaitMs = cmd::EXECUTION_TIME_SINGLE_SHOT_MS + 3U;
-      break;
     case OperationKind::SINGLE_SHOT_RHT_ONLY:
       limitsValue.maxCallbacks = 5;
-      limitsValue.maxWaitMs = cmd::EXECUTION_TIME_SINGLE_SHOT_RHT_MS + 3U;
+      limitsValue.maxWaitMs = guardedWaitMs(_executionWaitMs(kind)) +
+                              3U * SHORT_WAIT_MS;
       break;
     case OperationKind::SET_TEMPERATURE_OFFSET:
     case OperationKind::SET_SENSOR_ALTITUDE:
@@ -474,53 +480,53 @@ OperationLimits SCD41::limits(OperationKind kind) {
     case OperationKind::SET_ASC_INITIAL_PERIOD:
     case OperationKind::SET_ASC_STANDARD_PERIOD:
       limitsValue.maxCallbacks = 5;
-      limitsValue.maxWaitMs = 4;
+      limitsValue.maxWaitMs = 4U * SHORT_WAIT_MS;
       break;
     case OperationKind::READ_CONFIGURATION:
       limitsValue.maxCallbacks = 14;
-      limitsValue.maxWaitMs = 13;
+      limitsValue.maxWaitMs = 13U * SHORT_WAIT_MS;
       break;
     case OperationKind::WAKE_UP:
     case OperationKind::REINIT:
-      // Both settle for 30 ms (EXECUTION_TIME_REINIT_MS equals the power-up
-      // settle), then take three short waits for the serial/variant reads.
       limitsValue.maxCallbacks = 5;
-      limitsValue.maxWaitMs = cmd::EXECUTION_TIME_POWER_UP_MS +
-                              3U * cmd::EXECUTION_TIME_SHORT_MS;
+      limitsValue.maxWaitMs = guardedWaitMs(_executionWaitMs(kind)) +
+                              IDENTITY_WAIT_MS;
       break;
     case OperationKind::SELF_TEST:
       limitsValue.maxCallbacks = 2;
-      limitsValue.maxWaitMs = cmd::EXECUTION_TIME_SELF_TEST_MS;
+      limitsValue.maxWaitMs = guardedWaitMs(_executionWaitMs(kind));
       limitsValue.operationClass = OperationClass::MAINTENANCE;
       break;
     case OperationKind::FORCED_RECALIBRATION:
       limitsValue.maxCallbacks = 2;
-      limitsValue.maxWaitMs = cmd::EXECUTION_TIME_FRC_MS;
+      limitsValue.maxWaitMs = guardedWaitMs(_executionWaitMs(kind));
       limitsValue.operationClass = OperationClass::MAINTENANCE;
       limitsValue.writesNonvolatile = true;
       break;
     case OperationKind::PERSIST_SETTINGS:
       limitsValue.maxCallbacks = 1;
-      limitsValue.maxWaitMs = cmd::EXECUTION_TIME_PERSIST_MS;
+      limitsValue.maxWaitMs = guardedWaitMs(_executionWaitMs(kind));
       limitsValue.operationClass = OperationClass::MAINTENANCE;
       limitsValue.writesNonvolatile = true;
       break;
     case OperationKind::FACTORY_RESET:
       limitsValue.maxCallbacks = 5;
-      limitsValue.maxWaitMs = cmd::EXECUTION_TIME_FACTORY_RESET_MS + 3U;
+      limitsValue.maxWaitMs = guardedWaitMs(_executionWaitMs(kind)) +
+                              IDENTITY_WAIT_MS;
       limitsValue.operationClass = OperationClass::MAINTENANCE;
       limitsValue.writesNonvolatile = true;
       limitsValue.destructive = true;
       break;
     case OperationKind::DIAGNOSTIC_READ_WORDS:
       limitsValue.maxCallbacks = 2;
-      limitsValue.maxWaitMs = 1;
+      limitsValue.maxWaitMs = SHORT_WAIT_MS;
       limitsValue.operationClass = OperationClass::DIAGNOSTIC;
       break;
     case OperationKind::DIAGNOSTIC_WRITE_COMMAND:
     case OperationKind::DIAGNOSTIC_WRITE_WORD:
+      // The write completes on acknowledgement. Budget its retained spacing.
       limitsValue.maxCallbacks = 1;
-      limitsValue.maxWaitMs = 1;
+      limitsValue.maxWaitMs = SHORT_WAIT_MS;
       limitsValue.operationClass = OperationClass::DIAGNOSTIC;
       break;
     case OperationKind::NONE:
@@ -838,7 +844,7 @@ Status SCD41::_beginOperation(const OperationRequest& request,
 
   if (request.kind == OperationKind::ATTACH) {
     _active.phase = OperationPhase::WAIT_POWER_UP;
-    _active.nextDueMs = options.nowMs + _config.powerUpDelayMs;
+    _active.nextDueMs = options.nowMs + guardedWaitMs(_config.powerUpDelayMs);
   } else if (request.kind == OperationKind::FETCH_SAMPLE) {
     _active.phase = OperationPhase::SEND_READY_COMMAND;
   } else if (request.kind == OperationKind::SINGLE_SHOT ||
@@ -929,7 +935,7 @@ Status SCD41::_stepAttach(uint32_t& nowMs, uint8_t& callbacksRemaining) {
       // remaining reconciliation phases are fallible.
       _markReconciliationRequired();
       _active.phase = OperationPhase::WAIT_WAKE;
-      _active.nextDueMs = nowMs + cmd::EXECUTION_TIME_POWER_UP_MS;
+      _active.nextDueMs = _nextSafeCommandMs;
       return Status::Error(Err::IN_PROGRESS, "Waiting after wake");
 
     case OperationPhase::WAIT_WAKE:
@@ -946,7 +952,7 @@ Status SCD41::_stepAttach(uint32_t& nowMs, uint8_t& callbacksRemaining) {
       if (status.inProgress()) return status;
       if (!status.ok()) return status;
       _active.phase = OperationPhase::WAIT_STOP;
-      _active.nextDueMs = nowMs + cmd::EXECUTION_TIME_STOP_PERIODIC_MS;
+      _active.nextDueMs = _nextSafeCommandMs;
       return Status::Error(Err::IN_PROGRESS, "Waiting after stop");
 
     case OperationPhase::WAIT_STOP:
@@ -962,7 +968,7 @@ Status SCD41::_stepAttach(uint32_t& nowMs, uint8_t& callbacksRemaining) {
       if (status.inProgress()) return status;
       if (!status.ok()) return status;
       _active.phase = OperationPhase::WAIT_EXECUTION;
-      _active.nextDueMs = nowMs + cmd::EXECUTION_TIME_SHORT_MS;
+      _active.nextDueMs = _nextSafeCommandMs;
       return Status::Error(Err::IN_PROGRESS, "Waiting for identity");
 
     case OperationPhase::WAIT_EXECUTION:
@@ -993,7 +999,7 @@ Status SCD41::_stepAttach(uint32_t& nowMs, uint8_t& callbacksRemaining) {
       if (status.inProgress()) return status;
       if (!status.ok()) return status;
       _active.phase = OperationPhase::WAIT_EXECUTION;
-      _active.nextDueMs = nowMs + cmd::EXECUTION_TIME_SHORT_MS;
+      _active.nextDueMs = _nextSafeCommandMs;
       return Status::Error(Err::IN_PROGRESS, "Waiting for variant");
 
     case OperationPhase::READ_VERIFY_RESPONSE: {
@@ -1060,7 +1066,7 @@ Status SCD41::_stepReadLike(uint32_t& nowMs, uint8_t& callbacksRemaining) {
       if (status.inProgress()) return status;
       if (!status.ok()) return status;
       _active.phase = OperationPhase::WAIT_EXECUTION;
-      _active.nextDueMs = nowMs + cmd::EXECUTION_TIME_SHORT_MS;
+      _active.nextDueMs = _nextSafeCommandMs;
       return Status::Error(Err::IN_PROGRESS, "Waiting for read response");
 
     case OperationPhase::WAIT_EXECUTION:
@@ -1176,7 +1182,7 @@ Status SCD41::_stepReadLike(uint32_t& nowMs, uint8_t& callbacksRemaining) {
       if (status.inProgress()) return status;
       if (!status.ok()) return status;
       _active.phase = OperationPhase::WAIT_EXECUTION;
-      _active.nextDueMs = nowMs + cmd::EXECUTION_TIME_SHORT_MS;
+      _active.nextDueMs = _nextSafeCommandMs;
       return Status::Error(Err::IN_PROGRESS, "Waiting for variant");
 
     case OperationPhase::READ_VERIFY_RESPONSE: {
@@ -1251,7 +1257,7 @@ Status SCD41::_stepWriteLike(uint32_t& nowMs, uint8_t& callbacksRemaining) {
           if (status.inProgress()) return status;
           if (!status.ok()) return status;
           _active.phase = OperationPhase::WAIT_EXECUTION;
-          _active.nextDueMs = nowMs + cmd::EXECUTION_TIME_SHORT_MS;
+          _active.nextDueMs = _nextSafeCommandMs;
           return Status::Error(Err::IN_PROGRESS, "Waiting for current setting");
         }
         if (_active.fieldIndex == 1U) {
@@ -1281,7 +1287,7 @@ Status SCD41::_stepWriteLike(uint32_t& nowMs, uint8_t& callbacksRemaining) {
           _active.effect = EffectState::ACKNOWLEDGED;
           _active.fieldIndex = 2U;
           _active.phase = OperationPhase::WAIT_EXECUTION;
-          _active.nextDueMs = nowMs + cmd::EXECUTION_TIME_SHORT_MS;
+          _active.nextDueMs = _nextSafeCommandMs;
           return Status::Error(Err::IN_PROGRESS, "Waiting after setting write");
         }
         status = _writeCommand(_readCommandFor(kind), TransferIntent::NORMAL,
@@ -1290,7 +1296,7 @@ Status SCD41::_stepWriteLike(uint32_t& nowMs, uint8_t& callbacksRemaining) {
         if (!status.ok()) return status;
         _active.fieldIndex = 3U;
         _active.phase = OperationPhase::WAIT_EXECUTION;
-        _active.nextDueMs = nowMs + cmd::EXECUTION_TIME_SHORT_MS;
+        _active.nextDueMs = _nextSafeCommandMs;
         return Status::Error(Err::IN_PROGRESS, "Waiting for setting verify");
 
       case OperationPhase::WAIT_EXECUTION:
@@ -1387,7 +1393,7 @@ Status SCD41::_stepWriteLike(uint32_t& nowMs, uint8_t& callbacksRemaining) {
         _active.effect = EffectState::ACKNOWLEDGED;
       }
       _active.phase = OperationPhase::WAIT_EXECUTION;
-      _active.nextDueMs = nowMs + _executionWaitMs(kind);
+      _active.nextDueMs = _nextSafeCommandMs;
       return Status::Error(Err::IN_PROGRESS, "Waiting for command completion");
     }
 
@@ -1426,7 +1432,7 @@ Status SCD41::_stepWriteLike(uint32_t& nowMs, uint8_t& callbacksRemaining) {
       if (!status.ok()) return status;
       _active.phase = OperationPhase::WAIT_EXECUTION;
       _active.fieldIndex = 1U;
-      _active.nextDueMs = nowMs + cmd::EXECUTION_TIME_SHORT_MS;
+      _active.nextDueMs = _nextSafeCommandMs;
       return Status::Error(Err::IN_PROGRESS, "Waiting for wake verification");
 
     case OperationPhase::READ_RESPONSE: {
@@ -1448,7 +1454,7 @@ Status SCD41::_stepWriteLike(uint32_t& nowMs, uint8_t& callbacksRemaining) {
       if (!status.ok()) return status;
       _active.phase = OperationPhase::WAIT_EXECUTION;
       _active.fieldIndex = 2U;
-      _active.nextDueMs = nowMs + cmd::EXECUTION_TIME_SHORT_MS;
+      _active.nextDueMs = _nextSafeCommandMs;
       return Status::Error(Err::IN_PROGRESS, "Waiting for wake variant");
 
     case OperationPhase::READ_VERIFY_RESPONSE: {
@@ -1524,7 +1530,7 @@ Status SCD41::_stepMeasurement(uint32_t& nowMs,
       if (!status.ok()) return status;
       _active.effect = EffectState::ACKNOWLEDGED;
       _active.phase = OperationPhase::WAIT_EXECUTION;
-      _active.nextDueMs = nowMs + _executionWaitMs(kind);
+      _active.nextDueMs = _nextSafeCommandMs;
       return Status::Error(Err::IN_PROGRESS, "Waiting for measurement");
 
     case OperationPhase::WAIT_EXECUTION:
@@ -1540,7 +1546,7 @@ Status SCD41::_stepMeasurement(uint32_t& nowMs,
       if (status.inProgress()) return status;
       if (!status.ok()) return status;
       _active.phase = OperationPhase::READ_READY_RESPONSE;
-      _active.nextDueMs = nowMs + cmd::EXECUTION_TIME_SHORT_MS;
+      _active.nextDueMs = _nextSafeCommandMs;
       return Status::Error(Err::IN_PROGRESS, "Waiting for ready response");
 
     case OperationPhase::READ_READY_RESPONSE: {
@@ -1569,7 +1575,7 @@ Status SCD41::_stepMeasurement(uint32_t& nowMs,
       if (status.inProgress()) return status;
       if (!status.ok()) return status;
       _active.phase = OperationPhase::READ_RESPONSE;
-      _active.nextDueMs = nowMs + cmd::EXECUTION_TIME_SHORT_MS;
+      _active.nextDueMs = _nextSafeCommandMs;
       return Status::Error(Err::IN_PROGRESS, "Waiting for sample response");
 
     case OperationPhase::READ_RESPONSE: {
@@ -1637,7 +1643,7 @@ Status SCD41::_stepMaintenance(uint32_t& nowMs,
         _configuration.persistenceIndeterminate = true;
       }
       _active.phase = OperationPhase::WAIT_EXECUTION;
-      _active.nextDueMs = nowMs + _executionWaitMs(kind);
+      _active.nextDueMs = _nextSafeCommandMs;
       return Status::Error(Err::IN_PROGRESS, "Waiting for maintenance command");
 
     case OperationPhase::WAIT_EXECUTION:
@@ -1701,7 +1707,7 @@ Status SCD41::_stepMaintenance(uint32_t& nowMs,
       if (status.inProgress()) return status;
       if (!status.ok()) return status;
       _active.phase = OperationPhase::READ_VERIFY_RESPONSE;
-      _active.nextDueMs = nowMs + cmd::EXECUTION_TIME_SHORT_MS;
+      _active.nextDueMs = _nextSafeCommandMs;
       return Status::Error(Err::IN_PROGRESS, "Waiting for identity verify");
 
     case OperationPhase::READ_VERIFY_RESPONSE: {
@@ -1797,7 +1803,7 @@ Status SCD41::_stepDiagnostic(uint32_t& nowMs,
         _active.effect = EffectState::ACKNOWLEDGED;
         _markReconciliationRequired();
         _active.phase = OperationPhase::WAIT_EXECUTION;
-        _active.nextDueMs = nowMs + cmd::EXECUTION_TIME_SHORT_MS;
+        _active.nextDueMs = _nextSafeCommandMs;
         return Status::Error(Err::IN_PROGRESS, "Waiting for diagnostic read");
       }
       if (kind == OperationKind::DIAGNOSTIC_WRITE_WORD) {
@@ -2011,9 +2017,9 @@ Status SCD41::_attemptTransfer(const uint8_t* writeData, size_t writeLength,
                        : cmd::EXECUTION_TIME_STOP_PERIODIC_MS;
       }
     }
-    // Retain the full sensor wait even when a callback fails or crosses its
-    // deadline before the step can enter its normal wait phase.
-    _nextSafeCommandMs = nowMs + settleMs;
+    // Wait phases copy this absolute time. Keep it even if the transfer
+    // fails or crosses the deadline before the phase can begin.
+    _nextSafeCommandMs = nowMs + guardedWaitMs(settleMs);
     _nextSafeCommandValid = true;
   }
 

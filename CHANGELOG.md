@@ -103,6 +103,15 @@ but the active unified transport maps ordinary NACKs to `Err::I2C_NACK`.
 
 ### Changed
 
+**Breaking timing change in the staged 2.0.0 manifest**
+
+- Budget one extra millisecond per positive wait in `limits(kind).maxWaitMs`.
+  A default attach now schedules 569 ms of waits and the maximum is 1539 ms.
+  Recompute fixed deadlines with the published limits, callback time and
+  owner scheduling margin. Deadlines still expire at equality.
+- The HIL runner checks the new minimum elapsed times for each successful
+  callback path, including unchanged settings and clean persistence.
+
 **Lifecycle and configuration**
 
 - `begin(const Config&)` is now a zero-I2C bind. Hardware discovery and
@@ -250,6 +259,11 @@ but the active unified transport maps ordinary NACKs to `Err::I2C_NACK`.
   status, complete `Config` contract, result-value mapping, and remaining evidence gate.
 
 ### Fixed
+
+- Preserve the full sensor wait when admission or callback completion occurs
+  just before a millisecond boundary. The phase and the retained safety gate
+  share one guarded timestamp, including after cancellation or timeout.
+  Acknowledged reset and reinit clear dirty fields only after this settle.
 
 **Sensor identity and protocol updates**
 

@@ -141,7 +141,7 @@ enum class OperationKind : uint8_t {
   READ_IDENTITY,             ///< Read and verify the serial number and variant.
   START_PERIODIC,            ///< Start standard periodic measurement.
   START_LOW_POWER_PERIODIC,  ///< Start low-power periodic measurement.
-  STOP_PERIODIC,             ///< Stop either periodic mode and wait 500 ms.
+  STOP_PERIODIC,             ///< Stop either periodic mode and wait at least 500 ms.
   READ_DATA_READY,           ///< Read the device data-ready status word.
   FETCH_SAMPLE,              ///< Fetch one available periodic sample.
   SINGLE_SHOT,               ///< Start and fetch a full 5-second single shot.
@@ -331,7 +331,7 @@ enum class OperationPhase : uint8_t {
   SEND_WAKE,           ///< Wake command attempt.
   WAIT_WAKE,           ///< Zero-I2C wake settle.
   SEND_STOP,           ///< Stop-periodic reconciliation attempt.
-  WAIT_STOP,           ///< Zero-I2C 500 ms stop settle.
+  WAIT_STOP,           ///< Zero-I2C stop settle of at least 500 ms.
   SEND_COMMAND,        ///< Primary command or payload attempt.
   WAIT_EXECUTION,      ///< Zero-I2C sensor execution wait.
   SEND_READY_COMMAND,  ///< Data-ready command write.
@@ -453,10 +453,11 @@ inline constexpr bool operator!=(const OperationId& lhs, const OperationId& rhs)
 struct OperationOptions {
   /// Caller correlation value. Zero is invalid.
   uint32_t requestId = 0;
-  /// Admission time in the owner's monotonic 32-bit millisecond clock.
+  /// Time sampled at admission, rounded down to whole milliseconds modulo 2^32.
   uint32_t nowMs = 0;
   /// Immutable absolute deadline in the same clock. It must be strictly after
-  /// `nowMs` and within 2^31 ms of it; `deadlineMs == nowMs` is rejected.
+  /// `nowMs` and less than 2^31 ms away. Expiry wins at equality, including
+  /// when a guarded wait ends on this tick.
   uint32_t deadlineMs = 0;
 };
 
@@ -621,7 +622,11 @@ struct OperationLimits {
   OperationClass operationClass = OperationClass::RUNTIME; ///< Policy/scheduling class.
   uint8_t maxCallbacks = 0; ///< Maximum physical callback attempts after admission.
   uint8_t maxRetries = 0; ///< Hidden retry count; always zero in this library.
-  uint32_t maxWaitMs = 0; ///< Post-admission wait; excludes carried safety gates.
+
+  /// Worst-case wait budget in ms, including one tick per positive interval.
+  /// Excludes callback time, owner scheduling delays and inherited gates.
+  /// Diagnostic writes reserve spacing even though they finish on acknowledgement.
+  uint32_t maxWaitMs = 0;
   bool writesNonvolatile = false; ///< Operation can change nonvolatile state.
   bool destructive = false; ///< Operation can reset or irreversibly alter state.
 };
@@ -683,7 +688,10 @@ struct RuntimeSnapshot {
   /// Earliest useful poll time for active work, including deadline expiry.
   /// Zero is a valid wrapping timestamp when `operationState` is `ACTIVE`.
   uint32_t nextDueMs = 0;
-  uint32_t nextSafeCommandMs = 0; ///< Earliest safe admission when validity is true.
+
+  /// Earliest admission allowed by the transfer gate when valid. Includes
+  /// the clock guard and can wrap to zero or outlast the operation deadline.
+  uint32_t nextSafeCommandMs = 0;
   bool nextSafeCommandValid = false; ///< Whether `nextSafeCommandMs` is meaningful.
   uint32_t sensorEpoch = 0; ///< Current cache/provenance epoch.
   bool reconciliationRequired = true; ///< `ATTACH` is required before managed work.
@@ -798,7 +806,8 @@ public:
   /// Advance the one active operation.
   /// Records owner time and expires elapsed safety gates even while idle or
   /// retaining a result. Observe time at intervals shorter than 2^31 ms.
-  /// @param nowMs Current time in the owner's wrapping 32-bit clock domain.
+  /// @param nowMs Current time on the same clock as admission and callback
+  ///     completion, rounded down to whole milliseconds modulo 2^32.
   /// @param maxCallbacks Hard callback-attempt budget for this call; zero is valid.
   /// @return Current slot state, progress status, callback use, and next due time.
   PollResult poll(uint32_t nowMs, uint8_t maxCallbacks = 1);

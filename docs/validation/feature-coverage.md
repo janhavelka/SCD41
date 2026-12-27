@@ -19,6 +19,12 @@ separates no-hardware dry runs from recorded physical runs.
 
 ## Datasheet command matrix
 
+The durations below describe sensor commands. The native suite separately
+checks the driver's [guarded wait budgets](../integration/external-i2c-owner.md#operation-classes-and-admission)
+and uses a simulated microsecond timeline to verify attach dispatch at
+fractional boundaries and across clock wrap. It also checks the retained
+admission gate after cancellation.
+
 All command and response words are MSB-first. Returned words are CRC-8 checked
 individually, and every payload word written by the driver carries CRC-8.
 

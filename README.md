@@ -104,15 +104,22 @@ delay `30..1000 ms`. Defaults are 50 ms and 30 ms respectively. The application
 should choose the smallest transport timeout that is safe for its controller and
 bus. Each callback's requested timeout is also capped by the remaining
 operation deadline; adapters must honor that request rather than always using
-the configured ceiling. The driver enforces the fixed 1 ms SCD41
-inter-command spacing internally.
+the configured ceiling.
+
+Use the same clock rounded down to whole milliseconds for admission, polling
+and transfer completion. A timestamp can omit almost 1 ms. The driver adds one
+tick to each positive wait to preserve the minimum elapsed time. The 1 ms
+spacing rule therefore takes two ticks, and the default 30 ms power-up wait
+takes 31 ticks. Report the actual completion timestamp without adding a margin.
+Recalculate tight deadlines using `limits(kind).maxWaitMs` as shown above.
+An operation times out if the deadline and the next required step coincide.
 
 | `Config` field | Contract | Default |
 | --- | --- | ---: |
 | `transfer` | Required synchronous callback for exactly one bounded attempt | null (invalid) |
 | `transferUser` | Non-owning context that must outlive use of the current binding | null |
 | `transferTimeoutMs` | Per-attempt bound in the range 1..1000 ms | 50 ms |
-| `powerUpDelayMs` | Initial attach wait in the range 30..1000 ms | 30 ms |
+| `powerUpDelayMs` | Minimum delay from each attach admission, 30..1000 ms | 30 ms |
 | `offlineThreshold` | Consecutive attempted failures for passive `OFFLINE`; zero disables only that transition | 5 |
 | `strictVariantCheck` | Require verified SCD41 variant identity | true |
 
@@ -150,10 +157,9 @@ poll. New owner integrations should use `poll()` because its result exposes
 state, identity, callback use, and the next due time.
 
 `SCD41::SCD41::limits(kind)` is the public scheduling contract for each
-operation. It reports the operation class, maximum callback count, internal
-retry count,
-sensor wait, and whether the operation writes nonvolatile state or is
-destructive. The library's internal retry count is zero. Applications may
+operation. It reports the operation class, maximum callback count, guarded
+wait budget, retry count, and whether the operation writes nonvolatile state
+or is destructive. The library's internal retry count is zero. Applications may
 retry only as new, separately identified operations after interpreting the
 previous terminal effect and reconciliation state.
 
@@ -338,8 +344,9 @@ invent address/data precision. Timeouts and bus errors are not expected NACKs.
 
 ## Device and hardware notes
 
-- Allow up to 30 ms after power-up before the first command.
-- Minimum command spacing is 1 ms.
+- Start attach after the supply reaches the power-up threshold. The sensor
+  can need up to 30 ms to become ready.
+- The driver requires at least 1 ms between transfers.
 - All 16-bit commands are MSB-first; every returned data word has CRC-8.
 - The sensor can draw 205 mA at 3.3 V. Connect VDD and VDDH together near the
   sensor and size the regulator and decoupling for that load; capacitor values

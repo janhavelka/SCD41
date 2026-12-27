@@ -219,11 +219,23 @@ advance within a mode/epoch. RHT-only samples must not mark CO2 valid. The cache
 concentrations in consecutive samples are valid and do not indicate staleness.
 Workflow summaries must include the exact expected operation sequence and every
 typed payload, including a zero self-test result and fully verified configuration
-reads. Successful callback counts are checked against each operation's actual
-phase sequence; a zero-transfer persistence no-op is recorded separately from
-an attempted write. The attach duration check conservatively covers wake, stop,
-and identity waits; initial power-up timing needs a power-cycle fixture because
-`recover` may start after that initial interval has already elapsed.
+reads.
+
+The runner checks each successful operation's callback count and minimum
+elapsed time using the CLI's wrapping millisecond timestamps. Each positive
+wait includes one guard tick for clock rounding. The default `ATTACH` takes
+at least 569 ms, including on `recover`. This covers 31 ms from admission,
+31 ms after wake, 501 ms after stop and three 2 ms identity intervals.
+Full and RHT-only single shots require at least 5007 ms and 57 ms respectively,
+including readiness and sample reads. A setting that needs no write takes
+two callbacks and at least 2 ms. A write with verification takes five callbacks
+and at least 8 ms. A clean persist can finish in 0 ms with zero callbacks and
+`NOT_ATTEMPTED`. A persist write requires one callback and at least 801 ms.
+
+An aggregate duration cannot establish the timing of individual I2C transfers.
+Use a bus trace to verify command spacing and execution waits. For power-up,
+also measure when the rail reaches the supply threshold on a power-cycle
+fixture. The CLI starts its timer at admission and cannot observe that threshold.
 
 ## Volatile configuration sweep
 

@@ -34,9 +34,12 @@ def assert_false(value, message: str) -> None:
         raise AssertionError(message)
 
 
+IDENTITY_OUTPUT = "identity valid=yes serial=0x100123456789 variant=SCD41 variant_word=0x1000 epoch=1\n"
+
+
 def operation_output(kind="ATTACH", request=1, generation=1, payload=None, duration=600, epoch=1):
     if payload is None:
-        payload = "identity valid=yes serial=0x100123456789 variant=SCD41 variant_word=0x1000 epoch=1\n"
+        payload = IDENTITY_OUTPUT
     callbacks = 4
     if kind == "ATTACH":
         callbacks = 6
@@ -59,6 +62,14 @@ HEALTH_OUTPUT = ("runtime bound=yes attached=yes state=READY mode=IDLE reconcile
                  "health transfer_ok=90 transfer_fail=0 consecutive=0 expected_nack=3 protocol_fail=0 crc_fail=0 operation_ok=30 operation_fail=0 cancelled=0\n"
                  "last_errors transfer=OK@0 protocol=OK@0 operation=OK@0 op=NONE request=0 generation=0\n")
 CONFIG_OUTPUT = ("config offset_mC=4000 altitude_m=100 pressure_Pa=100000 asc=on target_ppm=400 initial_h=44 standard_h=156 verified=0x007F dirty=0x0000 persistence_indeterminate=no\n")
+
+
+def setter_payload(field, value, configuration):
+    if field == "asc":
+        scalar = "bool=true" if value == "on" else "bool=false"
+    else:
+        scalar = f"{'signed' if field == 'offset_mC' else 'unsigned'}={value}"
+    return f"value {scalar}\n" + configuration
 
 
 class ChunkSerial:
@@ -280,12 +291,12 @@ def test_live_selfcheck_allows_sensor_silence_and_keeps_timeouts_bounded() -> No
             if self.admission_pending:
                 self.admission_pending = False
                 return b"workflow_start name=selfcheck cycles=1 steps=4\n"
-            if self.completes and self.clock.now - self.started >= 10.0:
+            if self.completes and self.clock.now - self.started >= 10.001:
                 if not hasattr(self, "pending"):
                     output = "".join(operation_output(kind, request=index + 1, payload=payload, duration=duration)
                                      for index, (kind, payload, duration) in enumerate((
                                          ("READ_IDENTITY", None, 100), ("READ_SENSOR_VARIANT", None, 100),
-                                         ("READ_CONFIGURATION", CONFIG_OUTPUT, 100), ("SELF_TEST", "selftest raw=0x0000\n", 10000))))
+                                         ("READ_CONFIGURATION", CONFIG_OUTPUT, 100), ("SELF_TEST", "selftest raw=0x0000\n", 10001))))
                     output += "workflow name=selfcheck progress=4/4 cycles=1/1 pass=4 warn=0 fail=0\nworkflow_summary name=selfcheck outcome=\x1b[32mPASS\x1b[0m\n"
                     self.pending = output.encode()
                 chunk, self.pending = self.pending[:size], self.pending[size:]
@@ -295,7 +306,7 @@ def test_live_selfcheck_allows_sensor_silence_and_keeps_timeouts_bounded() -> No
     default_idle = hil.parse_args([]).idle_timeout_s
     safe_step = next(step for step in hil.SAFE_STEPS if step.command == "selfcheck")
     cases = (
-        (safe_step, True, "pass", 10.0),
+        (safe_step, True, "pass", 10.001),
         (safe_step, False, "fail", default_idle),
         (hil.replace(safe_step, timeout_s=3.0), False, "fail", 3.0),
     )
@@ -367,7 +378,7 @@ def test_late_serial_response_cannot_pass_an_expired_deadline() -> None:
 
         def read(self, _size):
             self.clock.now += self.delay
-            return b"SCD41 version=1.3.2\n"
+            return b"SCD41 version=7.0.0\n"
 
     version_step = next(step for step in hil.SAFE_STEPS if step.command == "version")
     for delay, deadline, idle, expected_match in (
@@ -528,9 +539,9 @@ def test_health_counters_and_help_aliases() -> None:
     assert_false(hil.help_mentions_command("attach  Use recover after failure\n", "recover"), "help prose is not a command declaration")
 
 
-def sample_output(sequence=1, request=1, captured=5100, flags=15, mode="IDLE", epoch=1):
+def sample_output(sequence=1, request=1, captured=5107, flags=15, mode="IDLE", epoch=1, kind="SINGLE_SHOT"):
     payload = f"sample seq={sequence} epoch={epoch} mode={mode} co2=600 temp_mC=25000 rh_mPct=50000 flags=0x{flags:04X} at={captured}\n"
-    return operation_output("SINGLE_SHOT", request=request, payload=payload, duration=captured - 100, epoch=epoch)
+    return operation_output(kind, request=request, payload=payload, duration=captured - 100, epoch=epoch)
 
 
 def test_sample_freshness_validity_and_ranges() -> None:
@@ -543,9 +554,9 @@ def test_sample_freshness_validity_and_ranges() -> None:
     assert_equal(result["status"], "pass", "cached sample must equal the previously validated sample")
     for output in (
         sample_output(request=2),
-        sample_output(request=2, sequence=2).replace("at=5100", "at=5099"),
-        sample_output(request=2, sequence=2).replace("at=5100", "at=4294972396"),
-        sample_output(request=2, sequence=2).replace("at=5100", "at=-4294962196"),
+        sample_output(request=2, sequence=2).replace("at=5107", "at=5106"),
+        sample_output(request=2, sequence=2).replace("at=5107", f"at={5107 + 2**32}"),
+        sample_output(request=2, sequence=2).replace("at=5107", f"at={5107 - 2**32}"),
         sample_output(request=2, sequence=2, flags=7),
         sample_output(request=2, sequence=2).replace("co2=600", "co2=0"),
         sample_output(request=2, sequence=2).replace("co2=600", "co2=50000"),
@@ -556,12 +567,12 @@ def test_sample_freshness_validity_and_ranges() -> None:
     ):
         result, _ = capture(step, output, {"last_sample": state["last_sample"]})
         assert_equal(result["status"], "fail", "stale, invalid or wrongly attributed sample rejected")
-    result, _ = capture(step, sample_output(sequence=2, request=2, captured=10300), state)
+    result, _ = capture(step, sample_output(sequence=2, request=2, captured=10307), state)
     assert_equal(result["status"], "pass", "later sequence and timestamp pass")
     assert_equal(result["evidence"]["sample_interval_ms"], 5200, "actual device cadence is retained")
     rht_step = next(step for step in hil.SAFE_STEPS if step.command == "single rht")
     for flags, expected in ((14, "pass"), (15, "fail")):
-        output = sample_output(flags=flags).replace("SINGLE_SHOT", "SINGLE_SHOT_RHT_ONLY")
+        output = sample_output(flags=flags, kind="SINGLE_SHOT_RHT_ONLY")
         result, _ = capture(rht_step, output)
         assert_equal(result["status"], expected, "RHT-only CO2 validity is enforced")
 
@@ -596,11 +607,12 @@ def test_workflow_sequence_payload_and_callback_contracts() -> None:
     valid = (operation_output("READ_IDENTITY", request=1)
              + operation_output("READ_SENSOR_VARIANT", request=2)
              + operation_output("READ_CONFIGURATION", request=3, payload=CONFIG_OUTPUT)
-             + operation_output("SELF_TEST", request=4, payload="selftest raw=0x0000\n", duration=10000) + summary)
+             + operation_output("SELF_TEST", request=4, payload="selftest raw=0x0000\n", duration=10001) + summary)
     result, _ = capture(step, valid)
     assert_equal(result["status"], "pass", "complete real selfcheck sequence passes")
     wrong_sequence = "".join(operation_output("READ_DATA_READY", request=index + 1, payload="data_ready=yes raw=0x0001\n") for index in range(4)) + summary
-    for output in (wrong_sequence, valid.replace("selftest raw=0x0000\n", ""),
+    for output in (wrong_sequence, valid.replace("completed=10101", "completed=10100"),
+                   valid.replace("selftest raw=0x0000\n", ""),
                    valid.replace("selftest raw=0x0000", "selftest raw=0x0001"),
                    valid.replace("verified=0x007F", "verified=0x0001")):
         result, _ = capture(step, output)
@@ -608,17 +620,9 @@ def test_workflow_sequence_payload_and_callback_contracts() -> None:
     attach = hil.SAFE_STEPS[3]
     for output in (operation_output().replace("callbacks=6", "callbacks=0"),
                    operation_output().replace("callbacks=6", "callbacks=7"),
-                   operation_output(duration=532), operation_output(duration=19900)):
+                   operation_output(duration=568), operation_output(duration=19900)):
         result, _ = capture(attach, output)
         assert_equal(result["status"], "fail", "successful attach requires exact attempts, waits and exclusive deadline")
-    for kind, command, minimum, payload in (
-        ("WAKE_UP", "wake", 33, None), ("REINIT", "reinit", 33, None),
-        ("PERSIST_SETTINGS", "persist confirm", 800, CONFIG_OUTPUT),
-        ("FACTORY_RESET", "factory_reset confirm", 1203, CONFIG_OUTPUT),
-    ):
-        command_step = hil.Step("minimum wait", command, rf"op={kind} outcome=SUCCEEDED")
-        result, _ = capture(command_step, operation_output(kind, payload=payload, duration=minimum - 1))
-        assert_equal(result["status"], "fail", "maintenance cannot skip mandatory settle")
     persist_step = hil.Step("no-op persist", "persist confirm", r"op=PERSIST_SETTINGS outcome=SUCCEEDED")
     no_op = operation_output("PERSIST_SETTINGS", payload=CONFIG_OUTPUT, duration=0).replace("callbacks=1", "callbacks=0").replace("effect=VERIFIED", "effect=NOT_ATTEMPTED")
     result, _ = capture(persist_step, no_op)
@@ -626,8 +630,69 @@ def test_workflow_sequence_payload_and_callback_contracts() -> None:
     result, _ = capture(persist_step, no_op.replace("effect=NOT_ATTEMPTED", "effect=ACKNOWLEDGED"))
     assert_equal(result["status"], "fail", "zero callbacks cannot prove EEPROM acknowledgement")
     reset_step = hil.Step("factory identity proof", "factory_reset confirm", r"op=FACTORY_RESET outcome=SUCCEEDED")
-    result, _ = capture(reset_step, operation_output("FACTORY_RESET", payload=CONFIG_OUTPUT, duration=1203))
+    result, _ = capture(reset_step, operation_output("FACTORY_RESET", payload=CONFIG_OUTPUT, duration=1207))
     assert_equal(result["status"], "fail", "factory reset requires identity as well as configuration payload")
+
+
+def test_guarded_wait_boundaries() -> None:
+    def check(kind, command, output, minimum):
+        step = hil.Step("minimum wait", command, rf"op={kind} outcome=SUCCEEDED")
+        result, _ = capture(step, output)
+        assert_equal(result["status"], "pass", f"{kind} accepts {minimum} ms")
+        assert_equal(result["evidence"]["operations"][0]["duration_ms"], minimum, kind)
+        # Move admission only, keeping sample timestamps and payloads valid.
+        early = output.replace("timing started=100 ", "timing started=101 ")
+        result, _ = capture(step, early)
+        assert_equal(result["status"], "fail", f"{kind} rejects {minimum - 1} ms")
+        assert_equal(result["validation_errors"], ["successful operation skipped its mandatory sensor wait"],
+                     f"{kind} failed on elapsed time")
+
+    for kind, command, minimum, payload in (
+        ("ATTACH", "begin", 569, IDENTITY_OUTPUT),
+        ("ATTACH", "recover", 569, IDENTITY_OUTPUT),
+        ("READ_IDENTITY", "identity", 6, IDENTITY_OUTPUT),
+        ("READ_SENSOR_VARIANT", "variant", 2, IDENTITY_OUTPUT),
+        ("READ_DATA_READY", "dataready", 2, "data_ready=yes raw=0x0001\n"),
+        ("READ_CONFIGURATION", "settings", 26, CONFIG_OUTPUT),
+        ("START_PERIODIC", "periodic on", 2, ""),
+        ("START_LOW_POWER_PERIODIC", "periodic lp", 2, ""),
+        ("STOP_PERIODIC", "periodic off", 501, ""),
+        ("POWER_DOWN", "sleep", 2, ""),
+        ("WAKE_UP", "wake", 37, IDENTITY_OUTPUT),
+        ("REINIT", "reinit", 37, IDENTITY_OUTPUT),
+        ("SELF_TEST", "selftest", 10001, "selftest raw=0x0000\n"),
+        ("PERSIST_SETTINGS", "persist confirm", 801, CONFIG_OUTPUT),
+        ("FACTORY_RESET", "factory_reset confirm", 1207, IDENTITY_OUTPUT + CONFIG_OUTPUT),
+    ):
+        check(kind, command, operation_output(kind, payload=payload, duration=minimum), minimum)
+
+    for kind, command, minimum, flags, mode in (
+        ("FETCH_SAMPLE", "read", 6, 15, "PERIODIC"),
+        ("SINGLE_SHOT", "single full", 5007, 15, "IDLE"),
+        ("SINGLE_SHOT_RHT_ONLY", "single rht", 57, 14, "IDLE"),
+    ):
+        output = sample_output(kind=kind, mode=mode, flags=flags, captured=100 + minimum)
+        check(kind, command, output, minimum)
+
+    config = hil.records(CONFIG_OUTPUT, "config")[0][1]
+    for command, (field, name, *_rest) in hil.CONFIGURATION_FIELDS.items():
+        read = "READ_" + name
+        check(read, command, operation_output(read, payload=CONFIG_OUTPUT, duration=2), 2)
+        write = "SET_" + name
+        value = config[field]
+        payload = setter_payload(field, value, CONFIG_OUTPUT)
+        requested = int(value == "on") if field == "asc" else value
+        for callbacks, minimum in ((2, 2), (5, 8)):
+            output = operation_output(write, payload=payload, duration=minimum)
+            check(write, f"{command} {requested}",
+                  output.replace("callbacks=5", f"callbacks={callbacks}"), minimum)
+
+    step = hil.Step("wrap", "variant", r"op=READ_SENSOR_VARIANT outcome=SUCCEEDED")
+    wrapped = operation_output("READ_SENSOR_VARIANT").replace("started=100 completed=700", "started=4294967294 completed=0")
+    for output, status in ((wrapped, "pass"), (wrapped.replace("started=4294967294", "started=4294967295"), "fail"),
+                           (wrapped.replace("deadline=20000", "deadline=0"), "fail")):
+        result, _ = capture(step, output)
+        assert_equal(result["status"], status, "wait and exclusive deadline hold across wrap")
 
 
 def test_input_bounds_stale_input_and_short_writes() -> None:
@@ -717,8 +782,8 @@ def test_entire_runner_plans_with_serial_fixture() -> None:
 
         def operation(self, kind):
             self.request += 1
-            duration = {"SINGLE_SHOT": 5000, "SINGLE_SHOT_RHT_ONLY": 50, "SELF_TEST": 10000, "STOP_PERIODIC": 500,
-                        "ATTACH": 600, "PERSIST_SETTINGS": 800, "FACTORY_RESET": 1203}.get(kind, 100)
+            duration = {"SINGLE_SHOT": 5007, "SINGLE_SHOT_RHT_ONLY": 57, "SELF_TEST": 10001, "STOP_PERIODIC": 501,
+                        "ATTACH": 569, "PERSIST_SETTINGS": 801, "FACTORY_RESET": 1207}.get(kind, 100)
             if kind in ("START_PERIODIC", "START_LOW_POWER_PERIODIC", "STOP_PERIODIC", "ATTACH", "WAKE_UP", "POWER_DOWN"):
                 self.mode = {"START_PERIODIC": "PERIODIC", "START_LOW_POWER_PERIODIC": "LOW_POWER_PERIODIC", "POWER_DOWN": "POWER_DOWN"}.get(kind, "IDLE")
                 self.sequence = 0
@@ -732,14 +797,13 @@ def test_entire_runner_plans_with_serial_fixture() -> None:
                 if kind.startswith("SET_"):
                     field = next(entry[0] for entry in hil.CONFIGURATION_FIELDS.values() if kind == "SET_" + entry[1])
                     value = hil.records(self.configuration, "config")[0][1][field]
-                    scalar = f"bool={'true' if value == 'on' else 'false'}" if field == "asc" else f"{'signed' if field == 'offset_mC' else 'unsigned'}={value}"
-                    payload = f"value {scalar}\n" + payload
+                    payload = setter_payload(field, value, self.configuration)
             elif kind == "SELF_TEST":
                 payload = "selftest raw=0x0000\n"
             elif kind == "READ_DATA_READY":
                 payload = "data_ready=no raw=0x8000\n"
             elif kind in ("ATTACH", "READ_IDENTITY", "READ_SENSOR_VARIANT", "WAKE_UP", "FACTORY_RESET", "REINIT"):
-                payload = "identity valid=yes serial=0x100123456789 variant=SCD41 variant_word=0x1000 epoch=1\n"
+                payload = IDENTITY_OUTPUT
                 if kind == "FACTORY_RESET":
                     payload += self.configuration
             else:
@@ -831,6 +895,7 @@ def main() -> int:
         test_sample_freshness_validity_and_ranges,
         test_configuration_sweep_and_soak_plans,
         test_workflow_sequence_payload_and_callback_contracts,
+        test_guarded_wait_boundaries,
         test_input_bounds_stale_input_and_short_writes,
         test_live_failure_and_interruption_preserve_complete_plan,
         test_entire_runner_plans_with_serial_fixture,
