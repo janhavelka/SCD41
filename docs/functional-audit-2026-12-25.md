@@ -1,29 +1,72 @@
-# SCD41 functional bug audit
+# SCD41 functional audit
 
-2026-12-25 · [`main` at `b8e5d18b742d`](https://github.com/janhavelka/SCD41/commit/b8e5d18b742deb35bedd94a21eeccca35b093f9b)
+**One open finding, medium severity.** The December 25, 2026 audit covered
+[`b8e5d18`](https://github.com/janhavelka/SCD41/tree/b8e5d18b742deb35bedd94a21eeccca35b093f9b).
+The December 27 recheck used [`f2d7a33`](https://github.com/janhavelka/SCD41/tree/f2d7a33fd5a16d1469a9f5788eb3fdccd121430b).
+Both revisions have identical driver, adapter and test code.
 
-**1 confirmed functional bug.**
+## 1. Rounding down to milliseconds can shorten a sensor wait
 
-## Scope and evidence
+The driver can call the transport almost 1 ms early when the owner polls
+on the first eligible tick. This can consume nearly the entire wait before
+a short response read. A sensor still processing the command could reject
+the read. The host test measured callback times only. It establishes
+neither the interval on the bus nor a failure rate on either board.
 
-Core SCD41 owner operation engine, command table, public configuration and result contracts, injected transport normalization, runtime and sample caches, example transport adapters and CLI workflow, HIL command evidence parser.
+### Reproduction
 
-Read the operation phases, admission and cancellation paths, transport result normalization, setting verification and EEPROM bookkeeping, reset and variant handling, sample conversions and mode restrictions. Reviewed native tests and example transport clocks. Independently compiled a C++17 probe with g++ against the unchanged source and a microsecond-tracked simulated transport that returns floored millisecond completion times. The ATTACH command first dispatched 29001 microseconds after admission with a configured 30 ms power-up wait. The serial response read started just 1 microsecond after the serial command completed, despite the 1 ms command execution wait. No physical sensor, example firmware build or serial-port activity.
+Use the default 30 ms power-up delay and one callback per poll. Track time
+in microseconds, passing `uint32_t(us / 1000)` to both owner and transport
+APIs. Admit `ATTACH` at 999 µs. Poll at the start of each eligible
+millisecond and have each simulated transfer take 999 µs. Return an expected
+wake NACK, successful writes and a CRC-valid serial response.
 
-The native Unity test binary passed all 76 tests with none ignored. It was built directly from the driver and test sources with MinGW GCC 15.1 on Windows.
+| From | To | Scheduled wait | Elapsed before callback |
+| --- | --- | ---: | ---: |
+| Admission at 0.999 ms | Wake at 30 ms | 30 ms | 29.001 ms |
+| Wake completion at 30.999 ms | Stop at 60 ms | 30 ms | 29.001 ms |
+| Stop completion at 60.999 ms | Serial command at 560 ms | 500 ms | 499.001 ms |
+| Serial command completion at 560.999 ms | Response read at 561 ms | 1 ms | 0.001 ms |
+| Response completion at 561.999 ms | Variant command at 562 ms | 1 ms | 0.001 ms |
 
-[`src/SCD41.cpp:142-374`](https://github.com/janhavelka/SCD41/blob/b8e5d18b742deb35bedd94a21eeccca35b093f9b/src/SCD41.cpp#L142-L374) · [`src/SCD41.cpp:606-1048`](https://github.com/janhavelka/SCD41/blob/b8e5d18b742deb35bedd94a21eeccca35b093f9b/src/SCD41.cpp#L606-L1048) · [`src/SCD41.cpp:1050-1595`](https://github.com/janhavelka/SCD41/blob/b8e5d18b742deb35bedd94a21eeccca35b093f9b/src/SCD41.cpp#L1050-L1595) · [`src/SCD41.cpp:1597-1843`](https://github.com/janhavelka/SCD41/blob/b8e5d18b742deb35bedd94a21eeccca35b093f9b/src/SCD41.cpp#L1597-L1843) · [`src/SCD41.cpp:1845-2227`](https://github.com/janhavelka/SCD41/blob/b8e5d18b742deb35bedd94a21eeccca35b093f9b/src/SCD41.cpp#L1845-L2227) · [`src/SCD41.cpp:2296-2311`](https://github.com/janhavelka/SCD41/blob/b8e5d18b742deb35bedd94a21eeccca35b093f9b/src/SCD41.cpp#L2296-L2311) · [`include/SCD41/Config.h:38-83`](https://github.com/janhavelka/SCD41/blob/b8e5d18b742deb35bedd94a21eeccca35b093f9b/include/SCD41/Config.h#L38-L83) · [`include/SCD41/SCD41.h:672-778`](https://github.com/janhavelka/SCD41/blob/b8e5d18b742deb35bedd94a21eeccca35b093f9b/include/SCD41/SCD41.h#L672-L778) · [`include/SCD41/CommandTable.h:23-35`](https://github.com/janhavelka/SCD41/blob/b8e5d18b742deb35bedd94a21eeccca35b093f9b/include/SCD41/CommandTable.h#L23-L35) · [`examples/common/I2cTransport.h:31-35`](https://github.com/janhavelka/SCD41/blob/b8e5d18b742deb35bedd94a21eeccca35b093f9b/examples/common/I2cTransport.h#L31-L35) · [`examples/idf/basic/main/IdfI2cTransport.cpp:17-19`](https://github.com/janhavelka/SCD41/blob/b8e5d18b742deb35bedd94a21eeccca35b093f9b/examples/idf/basic/main/IdfI2cTransport.cpp#L17-L19) · [`docs/reference/scd41-protocol.md:166-175`](https://github.com/janhavelka/SCD41/blob/b8e5d18b742deb35bedd94a21eeccca35b093f9b/docs/reference/scd41-protocol.md#L166-L175) · [`docs/reference/scd41-protocol.md:195-213`](https://github.com/janhavelka/SCD41/blob/b8e5d18b742deb35bedd94a21eeccca35b093f9b/docs/reference/scd41-protocol.md#L195-L213) · [`tools/scd41_hil_runner.py:452-660`](https://github.com/janhavelka/SCD41/blob/b8e5d18b742deb35bedd94a21eeccca35b093f9b/tools/scd41_hil_runner.py#L452-L660) · [`test/test_basic.cpp:1133-1202`](https://github.com/janhavelka/SCD41/blob/b8e5d18b742deb35bedd94a21eeccca35b093f9b/test/test_basic.cpp#L1133-L1202) · [`test/test_basic.cpp:3255-3296`](https://github.com/janhavelka/SCD41/blob/b8e5d18b742deb35bedd94a21eeccca35b093f9b/test/test_basic.cpp#L3255-L3296)
+With admission and completions aligned to whole milliseconds, the probe
+observed the full waits. Scheduling the serial read at the 32-bit clock
+wrap reproduced the 1 µs interval. All 76 native tests passed.
+Their integer clock tests cannot distinguish 560.000 from 560.999 ms.
 
-## 1. Millisecond truncation permits sensor commands before required waits expire
+### Which claims hold
 
-**Medium severity.** A whole-millisecond timestamp can understate completion by almost one tick. Polling on the first eligible tick can therefore launch an early transfer. The host trace measured dispatch timing only.
+- **Response read and stop settle.** The [SCD4x datasheet v1.7](reference/vendor/SCD41_datasheet.pdf)
+  (April 2025, §3.4 and Tables 9, 12 and 27) requires waiting for command
+  execution before reading or issuing the next command. The driver cannot
+  guarantee those intervals with the clock above. Controller latency and
+  owner scheduling can extend the physical interval.
+- **Power-up.** Table 7 and §3.1 allow up to 30 ms from the supply threshold
+  to readiness. The probe confirms a short delay from admission. It did
+  not measure when the rail reached that threshold.
+- **Spacing after a read.** The general [1 ms spacing rule](reference/scd41-protocol.md#timing-rules)
+  is driver policy. The datasheet gives execution times for specific
+  commands and specifies no general 1 ms idle time.
+- **Cancellation.** The probe cancelled immediately after the stop write
+  and took the result. The driver accepted a new `ATTACH` 499.001 ms
+  after the write completed. The retained gate uses the same rounding.
+  Admission performs zero I2C and the new attach has its own power-up delay.
+- **Scheduling hint.** With budget one, the serial response returned
+  `nextDueMs = 561` while `nextSafeCommandMs = 562`. Polling again at tick
+  561 used zero callbacks and returned 562. The extra poll is harmless.
 
-[`src/SCD41.cpp:839-841`](https://github.com/janhavelka/SCD41/blob/b8e5d18b742deb35bedd94a21eeccca35b093f9b/src/SCD41.cpp#L839-L841) · [`src/SCD41.cpp:959-966`](https://github.com/janhavelka/SCD41/blob/b8e5d18b742deb35bedd94a21eeccca35b093f9b/src/SCD41.cpp#L959-L966) · [`src/SCD41.cpp:989-997`](https://github.com/janhavelka/SCD41/blob/b8e5d18b742deb35bedd94a21eeccca35b093f9b/src/SCD41.cpp#L989-L997) · [`src/SCD41.cpp:2000-2017`](https://github.com/janhavelka/SCD41/blob/b8e5d18b742deb35bedd94a21eeccca35b093f9b/src/SCD41.cpp#L2000-L2017) · [`examples/common/I2cTransport.h:31-35`](https://github.com/janhavelka/SCD41/blob/b8e5d18b742deb35bedd94a21eeccca35b093f9b/examples/common/I2cTransport.h#L31-L35) · [`examples/idf/basic/main/IdfI2cTransport.cpp:17-19`](https://github.com/janhavelka/SCD41/blob/b8e5d18b742deb35bedd94a21eeccca35b093f9b/examples/idf/basic/main/IdfI2cTransport.cpp#L17-L19) · [`examples/idf/basic/main/main.cpp:201`](https://github.com/janhavelka/SCD41/blob/b8e5d18b742deb35bedd94a21eeccca35b093f9b/examples/idf/basic/main/main.cpp#L201) · [`docs/reference/scd41-protocol.md:166-175`](https://github.com/janhavelka/SCD41/blob/b8e5d18b742deb35bedd94a21eeccca35b093f9b/docs/reference/scd41-protocol.md#L166-L175) · [`docs/reference/scd41-protocol.md:195-213`](https://github.com/janhavelka/SCD41/blob/b8e5d18b742deb35bedd94a21eeccca35b093f9b/docs/reference/scd41-protocol.md#L195-L213)
+### Cause and regression criteria
 
-**Reproduction** Use the supported millisecond clock as in both example adapters. Admit ATTACH at 0.999 ms and poll at timestamp 30. The power-up wait permits hardware work after only 29.001 ms. Complete a serial-number command at 560.999 ms, report completedMs=560, and poll at timestamp 561. The driver starts reading the response after 0.001 ms. The independent probe reproduced both cases.
+[`_beginOperation()`](../src/SCD41.cpp#L839) and
+[`_stepAttach()`](../src/SCD41.cpp#L911)
+add the nominal delay to the integer start or completion time.
+[`_attemptTransfer()`](../src/SCD41.cpp#L2000) does the same for the retained
+gate. The [ESP-IDF adapter](../examples/idf/basic/main/IdfI2cTransport.cpp#L17)
+truncates microseconds. The [Arduino adapter](../examples/common/I2cTransport.h#L35)
+uses `millis()`. Both expose only whole milliseconds.
 
-**Observed behavior** The driver promises at least 1 ms command spacing and models the published execution times. Truncating the callback time and adding the nominal wait can admit an I2C response read or following command almost 1 ms early. The adapters report whole milliseconds. An early read may encounter a busy sensor, but the probe did not measure any NACK or physical startup failure.
-
-**Recommended fix** Use conservative wait deadlines accounting for millisecond clock resolution. Apply the same rule to the physical safety gate and logical sensor wait phases, including ATTACH power-up. Align documented operation wait limits and example budgets with the conservative timing, or introduce a more precise explicit clock contract.
-
-**Regression test** Use a simulated microsecond clock with floored millisecond inputs. Complete a short command one microsecond before a millisecond boundary and verify that no I2C is invoked until at least 1000 microseconds of actual time have elapsed. Repeat for initial attach, stop settle and wraparound. Exercise both phase due and retained safety gate after cancellation.
+Account for clock resolution in phase waits and the retained gate together.
+Keep the owner's absolute deadline unchanged and review `limits(kind).maxWaitMs`
+and example budgets if extra ticks are needed. Check elapsed time with an
+independent microsecond clock at aligned and fractional boundaries, across
+wrap and after cancellation. Verify that early polls use zero callbacks.
