@@ -221,15 +221,16 @@ Workflow summaries must include the exact expected operation sequence and every
 typed payload, including a zero self-test result and fully verified configuration
 reads.
 
-The runner checks each successful operation's callback count and minimum
-elapsed time using the CLI's wrapping millisecond timestamps. Each positive
-wait includes one guard tick for clock rounding. The default `ATTACH` takes
-at least 569 ms, including on `recover`. This covers 31 ms from admission,
-31 ms after wake, 501 ms after stop and three 2 ms identity intervals.
-Full and RHT-only single shots require at least 5007 ms and 57 ms respectively,
-including readiness and sample reads. A setting that needs no write takes
-two callbacks and at least 2 ms. A write with verification takes five callbacks
-and at least 8 ms. A clean persist can finish in 0 ms with zero callbacks and
+The runner checks each successful operation's callback count and the difference
+between the CLI's wrapping start and completion timestamps. These minimum
+differences count whole millisecond ticks and include one guard tick per
+positive wait. The default `ATTACH` requires at least 569 ms, including on
+`recover`. This covers 31 ms from admission, 31 ms after wake, 501 ms after
+stop and three 2 ms identity intervals. Full and RHT-only single shots require
+at least 5007 ms and 57 ms respectively, including readiness and sample reads.
+A setting that needs no write takes two callbacks and at least 2 ms.
+A write with verification takes five callbacks and at least 8 ms.
+A clean persist can finish in the same tick with zero callbacks and
 `NOT_ATTEMPTED`. A persist write requires one callback and at least 801 ms.
 
 An aggregate duration cannot establish the timing of individual I2C transfers.
@@ -301,8 +302,10 @@ python tools/scd41_hil_runner.py @hilArguments --soak-samples 60 --soak-mode low
 python tools/scd41_hil_runner.py @hilArguments --soak-samples 360 --soak-mode single
 ```
 
-`--soak-samples` accepts 0..10000; 0 disables the group. Periodic reads wait 5.2 s,
-low-power reads wait 30.5 s, and single shots use their bounded 5 s operation.
+`--soak-samples` accepts 0..10000 and 0 disables the group. The runner waits
+5.2 s before periodic reads and 30.5 s before low-power reads. For a full
+single shot, the 5 s conversion and the readiness and sample reads require
+at least 5007 millisecond ticks in total.
 The runner verifies every sample and polls health after every 20 samples, stops
 periodic measurement at completion, and captures final health. JSON retains
 each operation ID, callback count, duration, sample, and inter-sample timestamp

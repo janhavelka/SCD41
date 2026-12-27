@@ -183,11 +183,7 @@ PollResult SCD41::poll(uint32_t nowMs, uint8_t maxCallbacks) {
   const bool ownerClockOk =
       !_lastOwnerNowValid || _timeReached(nowMs, _lastOwnerNowMs);
   if (ownerClockOk) {
-    _lastOwnerNowMs = nowMs;
-    _lastOwnerNowValid = true;
-    if (_nextSafeCommandValid && _timeReached(nowMs, _nextSafeCommandMs)) {
-      _nextSafeCommandValid = false;
-    }
+    _recordOwnerTime(nowMs);
   }
 
   if (_terminalValid) {
@@ -311,8 +307,7 @@ Status SCD41::cancel(const OperationId& id, uint32_t nowMs) {
   if (_lastOwnerNowValid && !_timeReached(nowMs, _lastOwnerNowMs)) {
     nowMs = _lastOwnerNowMs;
   }
-  _lastOwnerNowMs = nowMs;
-  _lastOwnerNowValid = true;
+  _recordOwnerTime(nowMs);
 
   EffectState effect = _active.effect;
   if (_active.callbacksUsed == 0U) {
@@ -839,8 +834,6 @@ Status SCD41::_beginOperation(const OperationRequest& request,
   _active.effect = _isEffectful(request.kind) ? EffectState::NOT_ATTEMPTED
                                                : EffectState::NONE;
   _lastTransferWasEffectful = false;
-  _lastOwnerNowMs = options.nowMs;
-  _lastOwnerNowValid = true;
 
   if (request.kind == OperationKind::ATTACH) {
     _active.phase = OperationPhase::WAIT_POWER_UP;
@@ -878,6 +871,7 @@ Status SCD41::_beginOperation(const OperationRequest& request,
     _active.desiredRaw = static_cast<uint16_t>(request.value);
   }
 
+  _recordOwnerTime(options.nowMs);
   _activeValid = true;
   return Status::Ok();
 }
@@ -2296,6 +2290,16 @@ void SCD41::_recordOperationOutcome(const OperationResult& result) {
       _health.lastOperationErrorId = result.id;
       _health.lastOperationErrorKind = result.kind;
       break;
+  }
+}
+
+void SCD41::_recordOwnerTime(uint32_t nowMs) {
+  _lastOwnerNowMs = nowMs;
+  _lastOwnerNowValid = true;
+  // Retire an elapsed gate on every accepted observation. By the next poll
+  // it could be half a clock range old and appear to be in the future.
+  if (_nextSafeCommandValid && _timeReached(nowMs, _nextSafeCommandMs)) {
+    _nextSafeCommandValid = false;
   }
 }
 

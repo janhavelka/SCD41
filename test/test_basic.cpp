@@ -982,16 +982,12 @@ void test_attach_budget_waiting_and_expected_wake_nack() {
   const OperationId id =
       startJob(device, OperationRequest::make(OperationKind::ATTACH), nowMs, nowMs + 5000, 2);
 
-  PollResult poll = pollChecked(device, bus, nowMs, 1);
+  const PollResult poll = pollChecked(device, bus, nowMs, 1);
   TEST_ASSERT_EQUAL_UINT8(0U, poll.callbacksUsed);
   TEST_ASSERT_EQUAL_UINT32(0U, operationCalls(bus));
-  TEST_ASSERT_TRUE(poll.nextDueMs != 0);
-
-  if (!timeReached(nowMs, poll.nextDueMs)) {
-    nowMs = poll.nextDueMs - 1U;
-    poll = pollChecked(device, bus, nowMs, 1);
-    TEST_ASSERT_EQUAL_UINT8(0U, poll.callbacksUsed);
-  }
+  TEST_ASSERT_EQUAL_UINT32(nowMs + 31U, poll.nextDueMs);
+  nowMs += 30U;
+  TEST_ASSERT_EQUAL_UINT8(0U, pollChecked(device, bus, nowMs).callbacksUsed);
 
   driveUntilTerminal(device, bus, nowMs, 1);
   const OperationResult result = takeTerminal(device, id);
@@ -1020,6 +1016,16 @@ void test_attach_budget_waiting_and_expected_wake_nack() {
   const OperationId idleId = startJob(
       idleDevice, OperationRequest::make(OperationKind::ATTACH), idleNowMs,
       idleNowMs + 5000U, 3);
+  // An expected stop NACK retains the full settle even with NO_EFFECT.
+  const PollResult stopped = driveUntilCallbacks(idleDevice, idleBus, idleNowMs, 2U);
+  TEST_ASSERT_EQUAL_UINT32(idleNowMs + 501U, stopped.nextDueMs);
+  TEST_ASSERT_TRUE(idleDevice.runtimeSnapshot().nextSafeCommandValid);
+  TEST_ASSERT_EQUAL_UINT32(idleNowMs + 501U, idleDevice.runtimeSnapshot().nextSafeCommandMs);
+  idleNowMs += 500U;
+  TEST_ASSERT_EQUAL_UINT8(0U, pollChecked(idleDevice, idleBus, idleNowMs).callbacksUsed);
+  ++idleNowMs;
+  TEST_ASSERT_EQUAL_UINT8(1U, pollChecked(idleDevice, idleBus, idleNowMs).callbacksUsed);
+  TEST_ASSERT_EQUAL_HEX16(cmd::CMD_GET_SERIAL_NUMBER, idleBus.trace[2].command);
   driveUntilTerminal(idleDevice, idleBus, idleNowMs);
   const OperationResult idleResult = takeTerminal(idleDevice, idleId);
   TEST_ASSERT_EQUAL(static_cast<uint8_t>(OperationOutcome::SUCCEEDED),
@@ -1142,6 +1148,7 @@ void test_cancelled_attach_retains_stop_gate_across_rebind_and_wrap() {
       clock.nowUs += 1000U;
       startJob(device, attach, clock.ms(), baseMs + 3000U, 2U);
       TEST_ASSERT_EQUAL_UINT32(2U, clock.bus.calls);
+      TEST_ASSERT_EQUAL_UINT32(clock.ms() + 31U, device.runtimeSnapshot().nextDueMs);
     }
   }
 }
@@ -1204,20 +1211,28 @@ void test_deadline_before_first_transfer_and_exact_boundary() {
 }
 
 void test_deadline_after_callback_reports_timeout_without_retry() {
-  ModelTransport bus;
-  Device device;
-  bindDevice(device, bus);
-  uint32_t nowMs = 10;
-  resetOperationTrace(bus);
-  faultRelativeCall(bus, 1, TransferCode::OK, TransferDisposition::COMPLETE, true, false, 1000);
-  const OperationId id =
-      startJob(device, OperationRequest::make(OperationKind::ATTACH), nowMs, 100, 5);
-  driveUntilTerminal(device, bus, nowMs);
-  const OperationResult result = takeTerminal(device, id);
-  TEST_ASSERT_EQUAL(static_cast<uint8_t>(OperationOutcome::TIMED_OUT),
-                    static_cast<uint8_t>(result.outcome));
-  TEST_ASSERT_EQUAL(static_cast<uint8_t>(Err::TIMEOUT), static_cast<uint8_t>(result.status.code));
-  TEST_ASSERT_EQUAL_UINT32(1U, operationCalls(bus));
+  const TransferCode wakeResults[] = {TransferCode::OK, TransferCode::NACK};
+  for (TransferCode code : wakeResults) {
+    ModelTransport bus;
+    Device device;
+    bindDevice(device, bus);
+    uint32_t nowMs = 10U;
+    const bool acknowledged = code == TransferCode::OK;
+    faultRelativeCall(bus, 1U, code,
+                      acknowledged ? TransferDisposition::COMPLETE : TransferDisposition::NO_EFFECT,
+                      acknowledged, false, 1000U);
+    const OperationId id =
+        startJob(device, OperationRequest::make(OperationKind::ATTACH), nowMs, 100U, 5U);
+    driveUntilTerminal(device, bus, nowMs);
+    const OperationResult result = takeTerminal(device, id);
+    TEST_ASSERT_EQUAL(static_cast<uint8_t>(OperationOutcome::TIMED_OUT),
+                      static_cast<uint8_t>(result.outcome));
+    TEST_ASSERT_EQUAL(static_cast<uint8_t>(Err::TIMEOUT), static_cast<uint8_t>(result.status.code));
+    TEST_ASSERT_EQUAL_UINT32(1U, operationCalls(bus));
+    TEST_ASSERT_EQUAL_UINT32(1000U, result.completedMs);
+    TEST_ASSERT_TRUE(device.runtimeSnapshot().nextSafeCommandValid);
+    TEST_ASSERT_EQUAL_UINT32(1031U, device.runtimeSnapshot().nextSafeCommandMs);
+  }
 }
 
 void test_deadline_and_waits_handle_u32_wrap() {
@@ -2320,6 +2335,9 @@ void test_transport_contract_failures_are_observable_and_passive() {
                     static_cast<uint8_t>(result.status.code));
   TEST_ASSERT_EQUAL_UINT32(result.startedMs,
                            device.healthSnapshot().lastTransferErrorMs);
+  TEST_ASSERT_EQUAL_UINT32(nowMs, result.completedMs);
+  TEST_ASSERT_TRUE(device.runtimeSnapshot().nextSafeCommandValid);
+  TEST_ASSERT_EQUAL_UINT32(nowMs + 2U, device.runtimeSnapshot().nextSafeCommandMs);
 }
 
 void test_transport_contradictions_and_spacing_are_conservative() {
@@ -3492,6 +3510,39 @@ void test_idle_and_retained_result_polls_observe_clock_across_long_uptime() {
   }
 }
 
+void test_elapsed_spacing_does_not_reappear_after_start_or_cancel() {
+  ModelTransport bus;
+  Device device;
+  bindDevice(device, bus);
+  uint32_t nowMs = 10U;
+  const OperationRequest attach = OperationRequest::make(OperationKind::ATTACH);
+  OperationId id = startJob(device, attach, nowMs, nowMs + 5000U);
+  driveUntilTerminal(device, bus, nowMs);
+  TEST_ASSERT_TRUE(takeTerminal(device, id).status.ok());
+
+  // Admission sees the old gate expire. The wake poll is over half a clock
+  // range from that gate, but only 31 ms from the accepted admission.
+  nowMs += INT32_MAX;
+  id = startJob(device, attach, nowMs, nowMs + 5000U, 2U);
+  nowMs += 31U;
+  TEST_ASSERT_EQUAL_UINT8(1U, pollChecked(device, bus, nowMs).callbacksUsed);
+  TEST_ASSERT_EQUAL_HEX16(cmd::CMD_WAKE_UP, bus.trace[bus.calls - 1U].command);
+  driveUntilTerminal(device, bus, nowMs);
+  TEST_ASSERT_TRUE(takeTerminal(device, id).status.ok());
+
+  // Cancellation is the last observation within half a range of the gate.
+  nowMs += 2U;
+  id = startJob(device, OperationRequest::make(OperationKind::READ_DATA_READY),
+                nowMs, nowMs + INT32_MAX, 3U);
+  TEST_ASSERT_EQUAL_UINT8(1U, pollChecked(device, bus, nowMs).callbacksUsed);
+  nowMs += INT32_MAX - 1U;
+  TEST_ASSERT_TRUE(device.cancel(id, nowMs).ok());
+  TEST_ASSERT_EQUAL(static_cast<uint8_t>(Err::CANCELLED),
+                    static_cast<uint8_t>(takeTerminal(device, id).status.code));
+  nowMs += 4U;
+  startJob(device, attach, nowMs, nowMs + 5000U, 4U);
+}
+
 void test_cancel_keeps_spacing_after_late_setting_preread_completion() {
   ModelTransport bus;
   Device device;
@@ -3769,6 +3820,9 @@ void test_reset_terminal_paths_clear_dirty_only_after_acknowledged_settle() {
                                                     ? OperationOutcome::CANCELLED
                                                     : OperationOutcome::TIMED_OUT),
                             static_cast<uint8_t>(result.outcome));
+          TEST_ASSERT_EQUAL(static_cast<uint8_t>(EffectState::ACKNOWLEDGED),
+                            static_cast<uint8_t>(result.effect));
+          TEST_ASSERT_EQUAL(boundary == 0U, device.runtimeSnapshot().nextSafeCommandValid);
           TEST_ASSERT_EQUAL_UINT32(1U, operationCalls(bus));
           TEST_ASSERT_TRUE(result.reconciliationRequired);
           TEST_ASSERT_FALSE(device.isAttached());
@@ -4488,6 +4542,7 @@ int main(int, char**) {
   RUN_TEST(test_cancel_before_mutation_preserves_periodic_session_and_attachment);
   RUN_TEST(test_later_callback_timestamp_does_not_advance_owner_clock_watermark);
   RUN_TEST(test_idle_and_retained_result_polls_observe_clock_across_long_uptime);
+  RUN_TEST(test_elapsed_spacing_does_not_reappear_after_start_or_cancel);
   RUN_TEST(test_cancel_keeps_spacing_after_late_setting_preread_completion);
   RUN_TEST(test_setting_deadline_has_same_reconciliation_in_poll_and_callback);
   RUN_TEST(test_late_and_ambiguous_commands_retain_full_sensor_settle_windows);

@@ -816,7 +816,8 @@ public:
   /// @return Only the delegated status; use `poll()` for slot state and next
   ///     due time. Successful idle and result-pending calls both return `OK`.
   Status tick(uint32_t nowMs);
-  /// Start one typed operation without invoking transport.
+  /// Start one typed operation without invoking transport. Admission records
+  /// owner time and expires any elapsed transfer gate.
   /// @param request Fixed typed operation request.
   /// @param options Nonzero request identity and valid absolute deadline.
   /// @param assignedId Receives the complete identity only when work is admitted.
@@ -825,7 +826,8 @@ public:
                OperationId& assignedId);
   /// Cancel active host work without I2C and retain one terminal result.
   /// Pure reads preserve attachment and measurement mode. An attempted
-  /// effectful write requires reconciliation; existing sensor waits remain.
+  /// effectful write requires reconciliation. Cancellation records owner
+  /// time and preserves any transfer gate that has not expired.
   /// @param id Exact active operation identity.
   /// @param nowMs Owner cancellation time; clamped to the last accepted owner
   ///     timestamp if it moves backwards, so clock errors cannot block cancel.
@@ -1005,6 +1007,7 @@ private:
   void _recordProtocolFailure(const Status& status, uint32_t nowMs);
   void _recordOperationOutcome(const OperationResult& result);
 
+  void _recordOwnerTime(uint32_t nowMs);
   uint32_t _nextPollDueMs() const;
   static bool _timeReached(uint32_t nowMs, uint32_t targetMs);
   static bool _deadlineValid(uint32_t nowMs, uint32_t deadlineMs);

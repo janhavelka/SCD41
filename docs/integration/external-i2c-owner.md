@@ -197,11 +197,12 @@ An acknowledged or ambiguous effectful transfer retains its full command
 settle time even if it fails or crosses the operation deadline. Cancellation
 preserves that gate without replacing it with the next logical phase time.
 
-Keep observing owner time less than 2^31 ms apart (about 24.8 days), including
-while idle or retaining a result. `poll()` records those observations and clears
-elapsed safety gates. Callback completion times drive transfer scheduling but
-do not replace the owner timestamp; repeated calls may reuse a sampled owner
-time while the sensor safety gate continues to prevent early I2C.
+Keep consecutive owner observations less than 2^31 ms apart (about 24.8 days).
+Successful admission, cancellation and polls with valid timestamps all clear
+expired safety gates. Continue polling while idle or retaining a result.
+Callback completion times drive transfer scheduling without replacing the
+owner timestamp. Repeated calls may reuse a sampled owner time while the
+sensor safety gate continues to prevent early I2C.
 
 `end()` also performs no I2C. Active work becomes a retained cancellation
 result. The application remains responsible for any desired stop command, bus
@@ -227,8 +228,8 @@ argument, that result uses the last owner timestamp accepted by the driver.
   gate for the next operation without delaying its own result.
 - `writesNonvolatile` and `destructive` flags
 
-Rare work is not forced into a steady-state latency. Self-test can wait 10 s,
-for example, while each poll still performs no more than the owner budget.
+Self-test requires 10001 ms of scheduled wait for a 10 s sensor execution
+time. Each poll still respects the owner's callback budget.
 The application may service other devices during zero-I2C waits; the driver
 does not schedule that work. Retain requests and their results long enough for
 the chosen operation deadline, including queue and scheduling delays.

@@ -264,6 +264,9 @@ but the active unified transport maps ordinary NACKs to `Err::I2C_NACK`.
   just before a millisecond boundary. The phase and the retained safety gate
   share one guarded timestamp, including after cancellation or timeout.
   Acknowledged reset and reinit clear dirty fields only after this settle.
+- Retire expired transfer gates on admission and cancellation as well as
+  polling. This prevents a long gap between polls from reviving an old wait
+  when consecutive owner timestamps are still less than 2^31 ms apart.
 
 **Sensor identity and protocol updates**
 

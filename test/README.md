@@ -98,6 +98,10 @@ later-tick completions, maximum power-up delay and a due tick of zero.
 
 Cancellation after stop must retain the gate across rebind. Reset and reinit
 tests check dirty state before, at and after guarded completion, including
-expiry without another execution step. Separate deadline tests ensure the
-guard never extends an owner deadline or a transfer timeout. These are host
-scheduling checks. Actual bus timing requires hardware measurements.
+expiry without another execution step. Long-uptime tests check that
+`start()` and `cancel()` retire expired gates before a later clock comparison
+could mistake them for future waits.
+
+Separate deadline tests ensure the guard never extends an owner deadline
+or a transfer timeout. These are host scheduling checks. Actual bus timing
+requires hardware measurements.
